@@ -162,6 +162,7 @@ class PythonExportBridge(
     suspend fun runLocalPythonScript(
         scriptContent: String,
         project: WorkspaceProject,
+        scriptFile: WorkspaceFile? = null,
         onLog: (String) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         onLog("[Chaquopy 3.11] Initializing minimal Python runtime for '${project.name}'...")
@@ -173,7 +174,21 @@ class PythonExportBridge(
 
         try {
             val bridgeMod = py.getModule("execulab_bridge")
-            val resultJson = bridgeMod.callAttr("run_script_sandbox", scriptContent, project.dir.absolutePath).toString()
+            val scriptPath = scriptFile?.file?.absolutePath
+                ?: File(workspaceManager.getFolderDir(project, WorkspaceFolder.SCRIPTS), "script.py").absolutePath
+            val execulabRoot = workspaceManager.getWorkspaceRoot().absolutePath
+            val sdcardRoot = workspaceManager.getExternalStorageRootPath()
+            val knownProjectsJson = JSONArray(workspaceManager.listProjects().map { it.name }).toString()
+
+            val resultJson = bridgeMod.callAttr(
+                "run_script_sandbox",
+                scriptContent,
+                project.dir.absolutePath,
+                scriptPath,
+                execulabRoot,
+                sdcardRoot,
+                knownProjectsJson
+            ).toString()
             val obj = JSONObject(resultJson)
             val stdout = obj.optString("stdout", "").trim()
             val stderr = obj.optString("stderr", "").trim()
@@ -196,11 +211,13 @@ class PythonExportBridge(
         outputModelName: String,
         targetBackend: String,
         remoteHost: String,
+        scriptFile: WorkspaceFile? = null,
         onLog: (String) -> Unit
     ): WorkspaceFile? = withContext(Dispatchers.IO) {
         val cleanModelName = if (outputModelName.endsWith(".pte")) outputModelName else "$outputModelName.pte"
+        val resolvedScript = workspaceManager.expandPathConstantsInText(scriptContent, project)
         onLog("Validating Python script via Chaquopy AST...")
-        val validation = validateSyntax("export.py", scriptContent)
+        val validation = validateSyntax("export.py", resolvedScript)
         if (!validation.isValid) {
             onLog("Validation error: ${validation.message}")
             return@withContext null
@@ -214,7 +231,7 @@ class PythonExportBridge(
         if (py != null) {
             try {
                 val bridgeMod = py.getModule("execulab_bridge")
-                val dimsJson = bridgeMod.callAttr("inspect_architecture_dims", scriptContent).toString()
+                val dimsJson = bridgeMod.callAttr("inspect_architecture_dims", resolvedScript).toString()
                 val dimsObj = JSONObject(dimsJson)
                 inD = dimsObj.optInt("inputDim", 4)
                 hidD = dimsObj.optInt("hiddenDim", 16)
@@ -225,7 +242,7 @@ class PythonExportBridge(
             }
         }
 
-        runLocalPythonScript(scriptContent, project, onLog)
+        runLocalPythonScript(resolvedScript, project, scriptFile, onLog)
 
         onLog("Target execution provider: ${targetBackend.uppercase()}")
         val normalizedHost = remoteHost.trim().trimEnd('/')
@@ -233,7 +250,7 @@ class PythonExportBridge(
             onLog("Connecting to Remote PyTorch Export Bridge at $normalizedHost...")
             try {
                 val payload = JSONObject().apply {
-                    put("script", scriptContent)
+                    put("script", resolvedScript)
                     put("output_name", cleanModelName)
                     put("backend", targetBackend)
                 }

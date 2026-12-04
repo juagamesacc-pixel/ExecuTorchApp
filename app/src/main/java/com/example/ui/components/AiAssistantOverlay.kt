@@ -1,0 +1,1192 @@
+package com.example.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.ai.AiProviderStore
+import com.example.ai.AiWireFormat
+import com.example.ai.CustomAiProviderConfig
+import com.example.ai.db.ChatMessageEntity
+import com.example.ui.ExecuLabUiState
+import com.example.ui.theme.AmberXNNPACK
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.CyanVulkan
+import com.example.ui.theme.EmeraldValid
+import com.example.ui.theme.ObsidianBorder
+import com.example.ui.theme.ObsidianElevated
+import com.example.ui.theme.ObsidianSubtle
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.PurpleTorch
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import java.util.UUID
+
+@Composable
+fun AiAssistantOverlay(
+    isOpen: Boolean,
+    uiState: ExecuLabUiState,
+    onDismiss: () -> Unit,
+    onSendPrompt: (String) -> Unit,
+    onRetryLastPrompt: () -> Unit,
+    onSelectSession: (String) -> Unit,
+    onCreateSession: () -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onLoadOlderMessages: () -> Unit,
+    onOpenReferencedFile: (String) -> Unit,
+    onSaveSnippetToProject: (String?, String) -> Unit,
+    onSelectProvider: (String) -> Unit,
+    onSaveCustomProvider: (CustomAiProviderConfig) -> Unit,
+    onDeleteCustomProvider: (String) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    AnimatedVisibility(
+        visible = isOpen,
+        enter = fadeIn(),
+        exit = fadeOut()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ObsidianVoid.copy(alpha = 0.72f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        )
+    }
+
+    AnimatedVisibility(
+        visible = isOpen,
+        enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            var promptDraft by remember { mutableStateOf("") }
+            var showProviderSetup by remember { mutableStateOf(false) }
+            var editingProvider by remember { mutableStateOf<CustomAiProviderConfig?>(null) }
+
+            val listState = rememberLazyListState()
+            val context = LocalContext.current
+
+            // Auto-scroll to bottom when new message arrives
+            LaunchedEffect(uiState.chatMessages.size) {
+                if (uiState.chatMessages.isNotEmpty() && !uiState.isLoadingOlderMessages) {
+                    listState.animateScrollToItem(uiState.chatMessages.lastIndex)
+                }
+            }
+
+            // Lazy-load older DB page when user scrolls near the top
+            val shouldLoadOlder by remember(uiState.hasMoreChatMessages, uiState.isLoadingOlderMessages) {
+                derivedStateOf {
+                    uiState.hasMoreChatMessages &&
+                        !uiState.isLoadingOlderMessages &&
+                        listState.firstVisibleItemIndex <= 1 &&
+                        uiState.chatMessages.isNotEmpty()
+                }
+            }
+            LaunchedEffect(shouldLoadOlder) {
+                if (shouldLoadOlder) {
+                    onLoadOlderMessages()
+                }
+            }
+
+            val activeCustomProvider = uiState.customProviders.find { it.id == uiState.activeProviderId }
+            val activeProviderBadge = if (activeCustomProvider != null) {
+                "${activeCustomProvider.name} • ${activeCustomProvider.apiKeys.size} keys (RR)"
+            } else {
+                "Gemini 4 (Firebase)"
+            }
+
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 680.dp)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.92f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianSurface)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(ObsidianElevated)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(PurpleTorch.copy(alpha = 0.18f))
+                                .border(1.dp, PurpleTorch.copy(alpha = 0.55f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = PurpleTorch,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "ExecuLab AI Agent",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = uiState.activeProject?.name ?: "project",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanVulkan,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(CyanVulkan.copy(alpha = 0.12f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                            Text(
+                                text = "Selective project context • SQLite lazy chat",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (showProviderSetup) CyanVulkan.copy(alpha = 0.18f) else ObsidianVoid)
+                                .border(
+                                    1.dp,
+                                    if (showProviderSetup) CyanVulkan else ObsidianBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { showProviderSetup = !showProviderSetup }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                .testTag("ai_provider_setup_toggle"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Hub,
+                                contentDescription = "Provider Setup",
+                                tint = CyanVulkan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = activeProviderBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanVulkan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 140.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("close_ai_overlay_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close AI Assistant",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Provider Setup Panel (built-in Firebase Gemini + Custom Providers with Round-Robin Keys)
+                if (showProviderSetup) {
+                    ProviderConfigPanel(
+                        activeProviderId = uiState.activeProviderId,
+                        providers = uiState.customProviders,
+                        editingProvider = editingProvider,
+                        onEditProvider = { editingProvider = it },
+                        onSelectProvider = { id ->
+                            onSelectProvider(id)
+                            editingProvider = null
+                        },
+                        onSaveProvider = { cfg ->
+                            onSaveCustomProvider(cfg)
+                            editingProvider = null
+                        },
+                        onDeleteProvider = { id ->
+                            onDeleteCustomProvider(id)
+                            if (editingProvider?.id == id) editingProvider = null
+                        },
+                        onClosePanel = { showProviderSetup = false },
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                } else {
+                    // Compact Session Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ObsidianVoid.copy(alpha = 0.65f))
+                            .border(0.5.dp, ObsidianBorder)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(EmeraldValid.copy(alpha = 0.14f))
+                                .border(1.dp, EmeraldValid.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                .clickable { onCreateSession() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("new_chat_session_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = EmeraldValid, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("New Chat", style = MaterialTheme.typography.labelSmall, color = EmeraldValid)
+                        }
+
+                        uiState.chatSessions.forEach { session ->
+                            val selected = session.id == uiState.activeChatSessionId
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (selected) PurpleTorch.copy(alpha = 0.18f) else ObsidianElevated)
+                                    .border(
+                                        1.dp,
+                                        if (selected) PurpleTorch else ObsidianBorder,
+                                        RoundedCornerShape(7.dp)
+                                    )
+                                    .clickable { onSelectSession(session.id) }
+                                    .padding(start = 8.dp, end = if (uiState.chatSessions.size > 1) 4.dp else 8.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${session.title} (${session.messageCount})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) TextPrimary else TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 150.dp)
+                                )
+                                if (uiState.chatSessions.size > 1) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Delete Session",
+                                        tint = TextMuted,
+                                        modifier = Modifier
+                                            .size(13.dp)
+                                            .clickable { onDeleteSession(session.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Messages List with Lazy Pagination
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (uiState.hasMoreChatMessages) {
+                            item(key = "load_older_header") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (uiState.isLoadingOlderMessages) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(6.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = CyanVulkan
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                "Loading older page from SQLite...",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary
+                                            )
+                                        }
+                                    } else {
+                                        TextButton(onClick = onLoadOlderMessages) {
+                                            Text(
+                                                "Load earlier messages",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CyanVulkan
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (uiState.chatMessages.isEmpty() && !uiState.isAgentRunning) {
+                            item(key = "empty_welcome") {
+                                EmptyAgentPromptStarters(
+                                    projectName = uiState.activeProject?.name ?: "project",
+                                    activeFileName = uiState.selectedFile?.name,
+                                    onPickPrompt = { starter ->
+                                        promptDraft = starter
+                                    }
+                                )
+                            }
+                        }
+
+                        items(
+                            items = uiState.chatMessages,
+                            key = { msg -> msg.id }
+                        ) { msg ->
+                            ChatMessageBubble(
+                                msg = msg,
+                                onOpenReferencedFile = onOpenReferencedFile,
+                                onCopyCode = { code ->
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("ExecuLab Snippet", code))
+                                    onNotify("Copied snippet to clipboard")
+                                },
+                                onSaveSnippet = { path, code ->
+                                    onSaveSnippetToProject(path, code)
+                                }
+                            )
+                        }
+
+                        if (uiState.isAgentRunning) {
+                            item(key = "agent_typing_status") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ObsidianElevated)
+                                        .border(1.dp, PurpleTorch.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PurpleTorch
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = uiState.agentStatusText ?: "Agent working...",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = TextPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        uiState.chatError?.let { err ->
+                            item(key = "agent_error_banner") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CrimsonAlert.copy(alpha = 0.14f))
+                                        .border(1.dp, CrimsonAlert.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = CrimsonAlert,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = err,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CrimsonAlert
+                                        )
+                                    }
+                                    TextButton(onClick = onRetryLastPrompt) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text("Retry", color = TextPrimary, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Prompt Input Bar
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ObsidianElevated)
+                            .border(0.5.dp, ObsidianBorder)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = promptDraft,
+                            onValueChange = { promptDraft = it },
+                            placeholder = {
+                                Text(
+                                    "Ask to generate datasets, add rows, explain code...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextMuted
+                                )
+                            },
+                            maxLines = 4,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PurpleTorch,
+                                unfocusedBorderColor = ObsidianBorder,
+                                focusedContainerColor = ObsidianVoid,
+                                unfocusedContainerColor = ObsidianVoid
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("ai_prompt_input")
+                        )
+
+                        val canSend = promptDraft.isNotBlank() && !uiState.isAgentRunning
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (canSend) PurpleTorch else ObsidianSubtle)
+                                .clickable(enabled = canSend) {
+                                    val sending = promptDraft.trim()
+                                    promptDraft = ""
+                                    onSendPrompt(sending)
+                                }
+                                .testTag("send_ai_prompt_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send Prompt",
+                                tint = if (canSend) ObsidianVoid else TextMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyAgentPromptStarters(
+    projectName: String,
+    activeFileName: String?,
+    onPickPrompt: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(ObsidianElevated)
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Selective ML Copilot for $projectName",
+            style = MaterialTheme.typography.labelLarge,
+            color = TextPrimary,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            text = "Inspects only strictly needed files inside $projectName (datasets, configs, or scripts) and stores history inside .execulab/chat_assistant.db.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary
+        )
+        val starters = listOf(
+            "Generate a balanced 15-row validation dataset in datasets/val_split.csv",
+            "Add 10 synthetic rows to the training CSV dataset",
+            activeFileName?.let { "Explain $it step by step" } ?: "Explain preprocess_data.py",
+            "Write a PyTorch residual MLP + Vulkan export script using /proj/ constants"
+        )
+        starters.forEach { prompt ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ObsidianVoid)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                    .clickable { onPickPrompt(prompt) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = CyanVulkan, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = prompt,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageBubble(
+    msg: ChatMessageEntity,
+    onOpenReferencedFile: (String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onSaveSnippet: (String?, String) -> Unit
+) {
+    val isUser = msg.role == "user"
+    val referenced = remember(msg.referencedFilesCsv) {
+        msg.referencedFilesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .clip(
+                    RoundedCornerShape(
+                        topStart = 12.dp,
+                        topEnd = 12.dp,
+                        bottomStart = if (isUser) 12.dp else 3.dp,
+                        bottomEnd = if (isUser) 3.dp else 12.dp
+                    )
+                )
+                .background(if (isUser) CyanVulkan.copy(alpha = 0.14f) else ObsidianElevated)
+                .border(
+                    1.dp,
+                    if (isUser) CyanVulkan.copy(alpha = 0.4f) else ObsidianBorder,
+                    RoundedCornerShape(
+                        topStart = 12.dp,
+                        topEnd = 12.dp,
+                        bottomStart = if (isUser) 12.dp else 3.dp,
+                        bottomEnd = if (isUser) 3.dp else 12.dp
+                    )
+                )
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (!isUser && msg.providerLabel.isNotBlank()) {
+                Text(
+                    text = msg.providerLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PurpleTorch,
+                    fontSize = 10.sp
+                )
+            }
+
+            Text(
+                text = msg.content,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary
+            )
+
+            // Referenced files chips (only files agent actually touched/read)
+            if (referenced.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    referenced.forEach { rel ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(ObsidianVoid)
+                                .border(1.dp, CyanVulkan.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                .clickable { onOpenReferencedFile(rel) }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (msg.actionApplied && rel == msg.targetPath) Icons.Default.CheckCircle else Icons.Default.Description,
+                                contentDescription = "Open $rel",
+                                tint = if (msg.actionApplied && rel == msg.targetPath) EmeraldValid else CyanVulkan,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = rel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Action status badge when agent wrote or appended to a project file
+            if (msg.actionApplied && !msg.targetPath.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(EmeraldValid.copy(alpha = 0.12f))
+                        .border(1.dp, EmeraldValid.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                        .clickable { onOpenReferencedFile(msg.targetPath) }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = EmeraldValid, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (msg.actionType == "APPEND_FILE") "Appended to ${msg.targetPath}" else "Saved ${msg.targetPath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldValid,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Text(
+                        text = "Open",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanVulkan,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            // Payload preview card for CODE_SNIPPET or generated payload
+            if (!msg.payloadContent.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianVoid)
+                        .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Code, contentDescription = null, tint = AmberXNNPACK, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = msg.targetPath ?: "Generated Payload",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberXNNPACK,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(ObsidianElevated)
+                                    .clickable { onCopyCode(msg.payloadContent) }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = TextSecondary, modifier = Modifier.size(12.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Copy", style = MaterialTheme.typography.labelSmall, color = TextSecondary, fontSize = 10.sp)
+                            }
+                            if (!msg.actionApplied) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(EmeraldValid.copy(alpha = 0.16f))
+                                        .clickable { onSaveSnippet(msg.targetPath, msg.payloadContent) }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Save, contentDescription = "Save to Project", tint = EmeraldValid, modifier = Modifier.size(12.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("Save File", style = MaterialTheme.typography.labelSmall, color = EmeraldValid, fontSize = 10.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = msg.payloadContent.lines().take(24).joinToString("\n") +
+                            if (msg.payloadContent.lines().size > 24) "\n... (${msg.payloadContent.lines().size} lines)" else "",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp
+                        ),
+                        color = TextPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderConfigPanel(
+    activeProviderId: String,
+    providers: List<CustomAiProviderConfig>,
+    editingProvider: CustomAiProviderConfig?,
+    onEditProvider: (CustomAiProviderConfig?) -> Unit,
+    onSelectProvider: (String) -> Unit,
+    onSaveProvider: (CustomAiProviderConfig) -> Unit,
+    onDeleteProvider: (String) -> Unit,
+    onClosePanel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "AI Providers & Round-Robin Keys",
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    onClick = {
+                        onEditProvider(
+                            CustomAiProviderConfig(
+                                id = UUID.randomUUID().toString(),
+                                name = "Custom OpenAI",
+                                wireFormat = AiWireFormat.OPENAI,
+                                baseUrl = "https://api.openai.com",
+                                endpointPath = "/v1/chat/completions",
+                                modelName = "gpt-4o-mini",
+                                authHeaderName = "Authorization",
+                                useBearerPrefix = true,
+                                apiKeys = emptyList()
+                            )
+                        )
+                    }
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = EmeraldValid, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("Add Provider", color = EmeraldValid, style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(onClick = onClosePanel) {
+                    Text("Done", color = CyanVulkan, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
+        // Built-in Firebase Gemini card
+        val isGeminiActive = activeProviderId == AiProviderStore.FIREBASE_GEMINI_ID
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isGeminiActive) PurpleTorch.copy(alpha = 0.14f) else ObsidianElevated)
+                .border(1.dp, if (isGeminiActive) PurpleTorch else ObsidianBorder, RoundedCornerShape(10.dp))
+                .clickable { onSelectProvider(AiProviderStore.FIREBASE_GEMINI_ID) }
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Gemini (Built-in Firebase AI Logic)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextPrimary
+                )
+                Text(
+                    "gemini-4-hydrogen -> gemini-3.5-flash-lite failover • No API key needed",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+            }
+            if (isGeminiActive) {
+                Icon(Icons.Default.CheckCircle, contentDescription = "Active", tint = PurpleTorch, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // Configured Custom Providers
+        providers.forEach { p ->
+            val isActive = p.id == activeProviderId
+            val currentSlot = if (p.apiKeys.isEmpty()) 0 else (p.nextKeyIndex % p.apiKeys.size) + 1
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isActive) CyanVulkan.copy(alpha = 0.13f) else ObsidianElevated)
+                    .border(1.dp, if (isActive) CyanVulkan else ObsidianBorder, RoundedCornerShape(10.dp))
+                    .clickable { onSelectProvider(p.id) }
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(p.name, style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = p.wireFormat.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberXNNPACK,
+                            fontSize = 10.sp
+                        )
+                    }
+                    Text(
+                        text = "${p.fullEndpointUrl()} • model=${p.modelName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${p.apiKeys.size} API key(s) • Next RR slot: #$currentSlot",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldValid,
+                        fontSize = 10.sp
+                    )
+                }
+                Row {
+                    IconButton(onClick = { onEditProvider(p) }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Provider", tint = CyanVulkan, modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(onClick = { onDeleteProvider(p.id) }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete Provider", tint = CrimsonAlert, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
+        // Provider Editor Form
+        editingProvider?.let { draft ->
+            CustomProviderEditorForm(
+                initial = draft,
+                onSave = onSaveProvider,
+                onCancel = { onEditProvider(null) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomProviderEditorForm(
+    initial: CustomAiProviderConfig,
+    onSave: (CustomAiProviderConfig) -> Unit,
+    onCancel: () -> Unit
+) {
+    var name by remember(initial.id) { mutableStateOf(initial.name) }
+    var wireFormat by remember(initial.id) { mutableStateOf(initial.wireFormat) }
+    var baseUrl by remember(initial.id) { mutableStateOf(initial.baseUrl) }
+    var endpointPath by remember(initial.id) { mutableStateOf(initial.endpointPath) }
+    var modelName by remember(initial.id) { mutableStateOf(initial.modelName) }
+    var authHeader by remember(initial.id) { mutableStateOf(initial.authHeaderName) }
+    var useBearer by remember(initial.id) { mutableStateOf(initial.useBearerPrefix) }
+    var keysText by remember(initial.id) { mutableStateOf(initial.apiKeys.joinToString("\n")) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = CyanVulkan,
+        unfocusedBorderColor = ObsidianBorder,
+        focusedContainerColor = ObsidianVoid,
+        unfocusedContainerColor = ObsidianVoid,
+        focusedTextColor = TextPrimary,
+        unfocusedTextColor = TextPrimary
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(ObsidianElevated)
+            .border(1.dp, CyanVulkan.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            "Configure Custom Endpoint & Round-Robin Keys",
+            style = MaterialTheme.typography.labelLarge,
+            color = CyanVulkan
+        )
+
+        // Endpoint Spec Presets
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AiWireFormat.values().forEach { fmt ->
+                val selected = wireFormat == fmt
+                Text(
+                    text = "${fmt.displayName} (${fmt.defaultEndpoint})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) ObsidianVoid else TextSecondary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) CyanVulkan else ObsidianVoid)
+                        .border(1.dp, if (selected) CyanVulkan else ObsidianBorder, RoundedCornerShape(7.dp))
+                        .clickable {
+                            wireFormat = fmt
+                            endpointPath = fmt.defaultEndpoint
+                            authHeader = fmt.defaultAuthHeader
+                            useBearer = fmt != AiWireFormat.ANTHROPIC
+                            if (fmt == AiWireFormat.ANTHROPIC && baseUrl.contains("openai.com")) {
+                                baseUrl = "https://api.anthropic.com"
+                                modelName = "claude-3-7-sonnet-latest"
+                            } else if (fmt == AiWireFormat.OPENAI && baseUrl.contains("anthropic.com")) {
+                                baseUrl = "https://api.openai.com"
+                                modelName = "gpt-4o-mini"
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            label = { Text("Provider Name") },
+            singleLine = true,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = baseUrl,
+            onValueChange = { baseUrl = it },
+            label = { Text("Base URL (e.g. https://api.openai.com)") },
+            singleLine = true,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = endpointPath,
+                onValueChange = { endpointPath = it },
+                label = { Text("Endpoint (/v1/chat/completions, /v1/messages, /messages)") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = modelName,
+                onValueChange = { modelName = it },
+                label = { Text("Model ID") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.weight(0.9f)
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedTextField(
+                value = authHeader,
+                onValueChange = { authHeader = it },
+                label = { Text("Auth Header (Authorization / x-api-key)") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.weight(1f)
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Bearer", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Switch(
+                    checked = useBearer,
+                    onCheckedChange = { useBearer = it },
+                    colors = SwitchDefaults.colors(checkedThumbColor = ObsidianVoid, checkedTrackColor = CyanVulkan)
+                )
+            }
+        }
+        OutlinedTextField(
+            value = keysText,
+            onValueChange = { keysText = it },
+            label = { Text("API Keys (one per line or comma-separated for Round-Robin)") },
+            minLines = 2,
+            maxLines = 5,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        val parsedKeys = keysText.split('\n', ',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${parsedKeys.size} key(s) queued for round-robin",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (parsedKeys.isNotEmpty()) EmeraldValid else AmberXNNPACK
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onCancel) {
+                    Text("Cancel", color = TextSecondary)
+                }
+                Button(
+                    onClick = {
+                        onSave(
+                            initial.copy(
+                                name = name,
+                                wireFormat = wireFormat,
+                                baseUrl = baseUrl,
+                                endpointPath = endpointPath,
+                                modelName = modelName,
+                                authHeaderName = authHeader,
+                                useBearerPrefix = useBearer,
+                                apiKeys = parsedKeys
+                            )
+                        )
+                    },
+                    enabled = baseUrl.isNotBlank() && modelName.isNotBlank() && parsedKeys.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldValid, contentColor = ObsidianVoid)
+                ) {
+                    Text("Save & Activate")
+                }
+            }
+        }
+    }
+}

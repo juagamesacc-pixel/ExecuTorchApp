@@ -26,3 +26,9 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -keepclassmembers class * extends androidx.camera.core.impl.Quirk { *; }
+
+# Room database & AI assistant package
+-keep class com.example.ai.db.** { *; }
+-keep class * extends androidx.room.RoomDatabase
+-keepclassmembers class * extends androidx.room.RoomDatabase { <init>(...); }
+-dontwarn com.google.firebase.**

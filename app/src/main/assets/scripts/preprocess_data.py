@@ -45,6 +45,6 @@ def normalize_csv(input_csv, output_csv):
     print(f"[ExecuLab] Saved normalized dataset to {output_csv}")
 
 if __name__ == '__main__':
-    in_path = sys.argv[1] if len(sys.argv) > 1 else 'iris_train.csv'
-    out_path = sys.argv[2] if len(sys.argv) > 2 else 'iris_train_norm.csv'
+    in_path = sys.argv[1] if len(sys.argv) > 1 else '../datasets/iris_train.csv'
+    out_path = sys.argv[2] if len(sys.argv) > 2 else '../datasets/iris_train_norm.csv'
     normalize_csv(in_path, out_path)

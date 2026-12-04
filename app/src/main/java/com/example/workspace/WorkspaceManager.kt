@@ -222,6 +222,22 @@ class WorkspaceManager(private val context: Context) {
             val sub = File(projDir, folder.dirName)
             if (!sub.exists()) sub.mkdirs()
         }
+        seedHelpGuideIfMissing(projDir)
+    }
+
+    private fun seedHelpGuideIfMissing(projDir: File) {
+        try {
+            val helpDest = File(projDir, "help.md")
+            if (!helpDest.exists()) {
+                context.assets.open("help.md").use { inStream ->
+                    FileOutputStream(helpDest).use { outStream ->
+                        inStream.copyTo(outStream)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to seed help.md into ${projDir.name}: ${e.message}")
+        }
     }
 
     private fun seedAssetsIntoProject(projDir: File) {
@@ -230,6 +246,7 @@ class WorkspaceManager(private val context: Context) {
             copyAssetFolderIfEmpty("datasets", File(projDir, WorkspaceFolder.DATASETS.dirName))
             copyAssetFolderIfEmpty("configs", File(projDir, WorkspaceFolder.CONFIGS.dirName))
             copyAssetFolderIfEmpty("scripts", File(projDir, WorkspaceFolder.SCRIPTS.dirName))
+            seedHelpGuideIfMissing(projDir)
         } catch (e: Exception) {
             Log.e(TAG, "Error seeding assets into project ${projDir.name}: ${e.message}", e)
         }
@@ -629,5 +646,118 @@ training:
             lastModified = fileObj.lastModified()
         )
         return ResolvedExternalTarget(project, folder, wsFile)
+    }
+
+    fun getExternalStorageRootPath(): String {
+        return Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+    }
+
+    fun resolveConstantPath(
+        rawPath: String,
+        activeProject: WorkspaceProject? = null,
+        relativeBaseDir: File? = null
+    ): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return rawPath
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("content://", ignoreCase = true)
+        ) {
+            return rawPath
+        }
+
+        val sdRoot = getExternalStorageRootPath()
+        val exRoot = getWorkspaceRoot().absolutePath.trimEnd('/')
+        val activeProjDir = activeProject?.dir?.absolutePath?.trimEnd('/')
+
+        val knownProjects = listProjects().map { it.name }.toMutableSet()
+        activeProject?.name?.let { knownProjects.add(it) }
+
+        val systemTopDirs = setOf(
+            "system", "vendor", "data", "dev", "proc", "sys", "etc",
+            "mnt", "product", "apex", "bin", "sbin", "lib", "usr", "tmp", "storage"
+        )
+        val projectPattern = Regex("^project\\d+$")
+
+        var expanded = when {
+            trimmed == "/sdcard" -> sdRoot
+            trimmed.startsWith("/sdcard/") -> sdRoot + trimmed.removePrefix("/sdcard")
+            trimmed == "/ex" -> exRoot
+            trimmed.startsWith("/ex/") -> exRoot + trimmed.removePrefix("/ex")
+            activeProjDir != null && trimmed == "/proj" -> activeProjDir
+            activeProjDir != null && trimmed.startsWith("/proj/") -> activeProjDir + trimmed.removePrefix("/proj")
+            trimmed.startsWith("/") && !trimmed.startsWith("//") -> {
+                val rest = trimmed.substring(1)
+                val slashIdx = rest.indexOf('/')
+                val head = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+                val tail = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+                if (head.isNotEmpty() &&
+                    head !in systemTopDirs &&
+                    (head in knownProjects || projectPattern.matches(head))
+                ) {
+                    "$exRoot/$head$tail"
+                } else {
+                    trimmed
+                }
+            }
+            else -> trimmed
+        }
+
+        val hadTrailingSlash = expanded.endsWith("/") && expanded.length > 1
+        if (relativeBaseDir != null && !expanded.startsWith("/")) {
+            expanded = try {
+                File(relativeBaseDir, expanded).canonicalPath + if (hadTrailingSlash) "/" else ""
+            } catch (_: Exception) {
+                expanded
+            }
+        } else if (expanded.startsWith("/") && expanded.contains("..")) {
+            expanded = try {
+                File(expanded).canonicalPath + if (hadTrailingSlash) "/" else ""
+            } catch (_: Exception) {
+                expanded
+            }
+        }
+        return expanded
+    }
+
+    fun expandPathConstantsInText(text: String, activeProject: WorkspaceProject? = null): String {
+        val sdRoot = getExternalStorageRootPath()
+        val exRoot = getWorkspaceRoot().absolutePath.trimEnd('/')
+        val activeProjDir = activeProject?.dir?.absolutePath?.trimEnd('/')
+
+        val knownProjects = listProjects().map { it.name }.toMutableSet()
+        activeProject?.name?.let { knownProjects.add(it) }
+
+        val systemTopDirs = setOf(
+            "system", "vendor", "data", "dev", "proc", "sys", "etc",
+            "mnt", "product", "apex", "bin", "sbin", "lib", "usr", "tmp", "storage"
+        )
+        val projectPattern = Regex("^project\\d+$")
+
+        // Matches quoted literals ("/ex/...", '/project1/...') or unquoted YAML path values (: /ex/...)
+        val tokenRegex = Regex("""(["'])(/[a-zA-Z0-9._-]+(?:/[^\n"']*)?)\1|(?<=:\s)(/[a-zA-Z0-9._-]+(?:/[^\s#]*)?)""")
+        return tokenRegex.replace(text) { match ->
+            val quote = match.groupValues[1]
+            val rawCandidate = if (quote.isNotEmpty()) match.groupValues[2] else match.groupValues[3]
+            val rest = rawCandidate.removePrefix("/")
+            val slashIdx = rest.indexOf('/')
+            val head = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+            val tail = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+
+            val resolved = when {
+                head == "sdcard" -> "$sdRoot$tail"
+                head == "ex" -> "$exRoot$tail"
+                head == "proj" && activeProjDir != null -> "$activeProjDir$tail"
+                head.isNotEmpty() && head !in systemTopDirs && (head in knownProjects || projectPattern.matches(head)) ->
+                    "$exRoot/$head$tail"
+                else -> null
+            }
+
+            if (resolved != null) {
+                if (quote.isNotEmpty()) "$quote$resolved$quote" else resolved
+            } else {
+                match.value
+            }
+        }
     }
 }

@@ -1,23 +1,29 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,18 +52,32 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -150,6 +170,7 @@ private class CodeSyntaxVisualTransformation(private val fileName: String) : Vis
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WorkspaceScreen(
     uiState: ExecuLabUiState,
@@ -162,12 +183,17 @@ fun WorkspaceScreen(
     onApplyConfig: () -> Unit,
     onRunLocalScript: () -> Unit,
     onTriggerExport: () -> Unit,
+    onExpandPathConstants: () -> Unit,
     onOpenInspector: (InspectorSheetType) -> Unit,
     onLoadModelToTrainer: (WorkspaceFile) -> Unit,
     onLoadModelToInference: (WorkspaceFile) -> Unit,
     onRequestPublicStorage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val isImeVisible = imeBottomPx > 0
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -409,6 +435,27 @@ fun WorkspaceScreen(
             val syntaxTransformation = remember(selectedFile.name) {
                 CodeSyntaxVisualTransformation(selectedFile.name)
             }
+            val fileKey = selectedFile.file.absolutePath
+            var textFieldValue by remember(fileKey) {
+                mutableStateOf(
+                    TextFieldValue(
+                        text = uiState.editorText,
+                        selection = TextRange(0)
+                    )
+                )
+            }
+            LaunchedEffect(fileKey, uiState.editorText) {
+                if (textFieldValue.text != uiState.editorText) {
+                    val clampedStart = textFieldValue.selection.start.coerceIn(0, uiState.editorText.length)
+                    val clampedEnd = textFieldValue.selection.end.coerceIn(0, uiState.editorText.length)
+                    textFieldValue = TextFieldValue(
+                        text = uiState.editorText,
+                        selection = TextRange(clampedStart, clampedEnd)
+                    )
+                }
+            }
+            val focusRequester = remember(fileKey) { FocusRequester() }
+            var showPathConstantsBar by remember { mutableStateOf(false) }
 
             Box(
                 modifier = Modifier
@@ -484,6 +531,23 @@ fun WorkspaceScreen(
                                 Text("Save", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                             }
 
+                            Button(
+                                onClick = { showPathConstantsBar = !showPathConstantsBar },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (showPathConstantsBar) PurpleTorch.copy(alpha = 0.25f) else ObsidianVoid,
+                                    contentColor = PurpleTorch
+                                ),
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .testTag("path_constants_toggle")
+                                    .height(34.dp)
+                            ) {
+                                Icon(Icons.Default.Folder, contentDescription = "Path Constants", modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Paths", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                            }
+
                             if (isJson) {
                                 Button(
                                     onClick = onApplyConfig,
@@ -532,6 +596,79 @@ fun WorkspaceScreen(
                         }
                     }
 
+                    // Compact Short Path Constants Strip (tap to insert constant at cursor or expand inline)
+                    if (showPathConstantsBar) {
+                        val activeProjAlias = "/${uiState.activeProject?.name ?: "project1"}/"
+                        val constants = remember(activeProjAlias) {
+                            listOf("/sdcard/", "/ex/", activeProjAlias, "../")
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ObsidianVoid)
+                                .border(width = 0.5.dp, color = ObsidianBorder)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            constants.forEach { alias ->
+                                Box(
+                                    modifier = Modifier
+                                        .testTag("insert_path_${alias.trim('/')}")
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(ObsidianElevated)
+                                        .border(1.dp, PurpleTorch.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                        .clickable {
+                                            val start = minOf(textFieldValue.selection.start, textFieldValue.selection.end)
+                                                .coerceIn(0, textFieldValue.text.length)
+                                            val end = maxOf(textFieldValue.selection.start, textFieldValue.selection.end)
+                                                .coerceIn(0, textFieldValue.text.length)
+                                            val newText = textFieldValue.text.substring(0, start) +
+                                                alias + textFieldValue.text.substring(end)
+                                            val newCursor = start + alias.length
+                                            textFieldValue = TextFieldValue(
+                                                text = newText,
+                                                selection = TextRange(newCursor)
+                                            )
+                                            onEditorTextChanged(newText)
+                                            focusRequester.requestFocus()
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = alias,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = PurpleTorch
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .testTag("expand_paths_button")
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(EmeraldValid.copy(alpha = 0.16f))
+                                    .border(1.dp, EmeraldValid, RoundedCornerShape(5.dp))
+                                    .clickable { onExpandPathConstants() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Expand",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = EmeraldValid
+                                )
+                            }
+                        }
+                    }
+
                     // Diagnostics banner if validation ran
                     uiState.validationResult?.let { diag ->
                         Row(
@@ -556,21 +693,61 @@ fun WorkspaceScreen(
                         }
                     }
 
-                    // Editor Text Area with synchronized Line Number Gutter and horizontal scroll
+                    // Editor Text Area with synchronized Line Number Gutter, cursor bring-into-view, and horizontal scroll
                     val vScrollState = rememberScrollState()
                     val hScrollState = rememberScrollState()
-                    val lineCount = maxOf(1, uiState.editorText.lines().size)
+                    val bringIntoViewRequester = remember(fileKey) { BringIntoViewRequester() }
+                    var textLayoutResult by remember(fileKey) { mutableStateOf<TextLayoutResult?>(null) }
+                    var isEditorFocused by remember(fileKey) { mutableStateOf(false) }
+                    var editorViewportHeightPx by remember { mutableIntStateOf(0) }
+
+                    LaunchedEffect(
+                        textFieldValue.selection,
+                        textFieldValue.text,
+                        imeBottomPx,
+                        editorViewportHeightPx,
+                        isEditorFocused,
+                        textLayoutResult
+                    ) {
+                        val layout = textLayoutResult ?: return@LaunchedEffect
+                        if (!isEditorFocused) return@LaunchedEffect
+                        if (layout.layoutInput.text.text != textFieldValue.text) return@LaunchedEffect
+
+                        val safeOffset = textFieldValue.selection.end.coerceIn(0, layout.layoutInput.text.length)
+                        val cursorRect = layout.getCursorRect(safeOffset)
+                        val extraBottomPx = with(density) { 56.dp.toPx() }
+                        val extraSidePx = with(density) { 40.dp.toPx() }
+                        val targetRect = Rect(
+                            left = (cursorRect.left - extraSidePx).coerceAtLeast(0f),
+                            top = (cursorRect.top - 16f).coerceAtLeast(0f),
+                            right = cursorRect.right + extraSidePx,
+                            bottom = cursorRect.bottom + extraBottomPx
+                        )
+                        bringIntoViewRequester.bringIntoView(targetRect)
+                    }
+
+                    val lineCount = maxOf(1, textFieldValue.text.lines().size)
 
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
+                            .onSizeChanged { editorViewportHeightPx = it.height }
                             .verticalScroll(vScrollState)
-                            .padding(8.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                textFieldValue = textFieldValue.copy(
+                                    selection = TextRange(textFieldValue.text.length)
+                                )
+                                focusRequester.requestFocus()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
                     ) {
                         Column(
                             modifier = Modifier
                                 .width(36.dp)
-                                .padding(end = 8.dp),
+                                .padding(end = 8.dp, bottom = 96.dp),
                             horizontalAlignment = Alignment.End
                         ) {
                             for (i in 1..lineCount) {
@@ -592,8 +769,15 @@ fun WorkspaceScreen(
                                 .horizontalScroll(hScrollState)
                         ) {
                             BasicTextField(
-                                value = uiState.editorText,
-                                onValueChange = onEditorTextChanged,
+                                value = textFieldValue,
+                                onValueChange = { updated ->
+                                    val textChanged = updated.text != textFieldValue.text
+                                    textFieldValue = updated
+                                    if (textChanged) {
+                                        onEditorTextChanged(updated.text)
+                                    }
+                                },
+                                onTextLayout = { textLayoutResult = it },
                                 visualTransformation = syntaxTransformation,
                                 textStyle = TextStyle(
                                     fontFamily = JetBrainsMonoFontFamily,
@@ -604,7 +788,17 @@ fun WorkspaceScreen(
                                 cursorBrush = SolidColor(CyanVulkan),
                                 modifier = Modifier
                                     .testTag("code_editor_field")
-                                    .defaultMinSize(minWidth = 600.dp)
+                                    .focusRequester(focusRequester)
+                                    .onFocusChanged { isEditorFocused = it.isFocused }
+                                    .bringIntoViewRequester(bringIntoViewRequester)
+                                    .defaultMinSize(minWidth = 600.dp, minHeight = 180.dp),
+                                decorationBox = { innerTextField ->
+                                    Box(
+                                        modifier = Modifier.padding(end = 48.dp, bottom = 96.dp)
+                                    ) {
+                                        innerTextField()
+                                    }
+                                }
                             )
                         }
                     }
@@ -612,7 +806,7 @@ fun WorkspaceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(78.dp))
+        Spacer(modifier = Modifier.height(if (isImeVisible) 4.dp else 78.dp))
     }
 }
 

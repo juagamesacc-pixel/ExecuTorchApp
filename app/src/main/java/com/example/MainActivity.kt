@@ -23,18 +23,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.PlayArrow
@@ -44,6 +50,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationRail
@@ -62,14 +70,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.platform.testTag
+import com.example.ai.configureAppCheck
 import com.example.ui.AppTab
 import com.example.ui.ExecuLabUiState
 import com.example.ui.ExecuLabViewModel
 import com.example.ui.InspectorSheetType
+import com.example.ui.components.AiAssistantOverlay
 import com.example.ui.components.FileManagerSliderPanel
 import com.example.ui.components.FloatingCommandPill
 import com.example.ui.components.InspectorBottomSheet
@@ -86,6 +100,7 @@ import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.PurpleTorch
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
@@ -122,6 +137,7 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         handleFileIntent(intent)
 
@@ -162,11 +178,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 BackHandler(
-                    enabled = uiState.isFileSliderOpen ||
+                    enabled = uiState.isAiOverlayOpen ||
+                        uiState.isFileSliderOpen ||
                         uiState.inspectorSheet != InspectorSheetType.NONE ||
                         uiState.currentTab != AppTab.WORKSPACE
                 ) {
                     when {
+                        uiState.isAiOverlayOpen -> viewModel.closeAiOverlay()
                         uiState.isFileSliderOpen -> viewModel.closeFileSlider()
                         uiState.inspectorSheet != InspectorSheetType.NONE -> viewModel.closeInspector()
                         else -> viewModel.setTab(AppTab.WORKSPACE)
@@ -207,9 +225,16 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
                 Scaffold(
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    snackbarHost = {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier.imePadding()
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .background(ObsidianVoid)
@@ -218,6 +243,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
+                            .imePadding()
                             .background(ObsidianVoid)
                     ) {
                         val isWideScreen = maxWidth >= 700.dp
@@ -230,7 +256,7 @@ class MainActivity : ComponentActivity() {
                                     modifier = Modifier
                                         .fillMaxHeight()
                                         .statusBarsPadding()
-                                        .navigationBarsPadding()
+                                        .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
                                 ) {
                                     Spacer(modifier = Modifier.weight(0.2f))
                                     NavigationRailItem(
@@ -325,7 +351,7 @@ class MainActivity : ComponentActivity() {
                                             .weight(1f)
                                             .widthIn(max = 860.dp)
                                             .fillMaxWidth()
-                                            .navigationBarsPadding()
+                                            .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
                                     )
                                 }
 
@@ -335,7 +361,7 @@ class MainActivity : ComponentActivity() {
                                             .width(360.dp)
                                             .fillMaxHeight()
                                             .statusBarsPadding()
-                                            .navigationBarsPadding()
+                                            .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
                                             .padding(top = 6.dp, end = 12.dp, bottom = 12.dp)
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(ObsidianElevated)
@@ -397,12 +423,14 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            FloatingCommandPill(
-                                currentTab = uiState.currentTab,
-                                onTabSelected = { viewModel.setTab(it) },
-                                onOpenInspector = { viewModel.openInspector(it) },
-                                modifier = Modifier.align(Alignment.BottomCenter)
-                            )
+                            if (!isImeVisible) {
+                                FloatingCommandPill(
+                                    currentTab = uiState.currentTab,
+                                    onTabSelected = { viewModel.setTab(it) },
+                                    onOpenInspector = { viewModel.openInspector(it) },
+                                    modifier = Modifier.align(Alignment.BottomCenter)
+                                )
+                            }
 
                             if (uiState.inspectorSheet != InspectorSheetType.NONE) {
                                 InspectorBottomSheet(
@@ -451,6 +479,54 @@ class MainActivity : ComponentActivity() {
                             onOpenExternalUri = { viewModel.handleIncomingIntentUri(it) },
                             onRequestPublicStorage = requestPublicStorage
                         )
+
+                        if (!uiState.isAiOverlayOpen &&
+                            !uiState.isFileSliderOpen &&
+                            uiState.inspectorSheet == InspectorSheetType.NONE &&
+                            !isImeVisible
+                        ) {
+                            FloatingActionButton(
+                                onClick = { viewModel.toggleAiOverlay() },
+                                shape = CircleShape,
+                                containerColor = PurpleTorch,
+                                contentColor = ObsidianVoid,
+                                elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 8.dp),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .navigationBarsPadding()
+                                    .padding(
+                                        end = 14.dp,
+                                        bottom = if (isWideScreen) 18.dp else 82.dp
+                                    )
+                                    .size(52.dp)
+                                    .border(1.5.dp, CyanVulkan.copy(alpha = 0.65f), CircleShape)
+                                    .testTag("ai_assistant_fab")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = "Open AI ML Assistant",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+
+                        AiAssistantOverlay(
+                            isOpen = uiState.isAiOverlayOpen,
+                            uiState = uiState,
+                            onDismiss = { viewModel.closeAiOverlay() },
+                            onSendPrompt = { viewModel.sendAiPrompt(it) },
+                            onRetryLastPrompt = { viewModel.retryLastAiPrompt() },
+                            onSelectSession = { viewModel.selectChatSession(it) },
+                            onCreateSession = { viewModel.createChatSession() },
+                            onDeleteSession = { viewModel.deleteChatSession(it) },
+                            onLoadOlderMessages = { viewModel.loadOlderChatMessages() },
+                            onOpenReferencedFile = { viewModel.openFileFromAiChip(it) },
+                            onSaveSnippetToProject = { path, code -> viewModel.saveSnippetToProject(path, code) },
+                            onSelectProvider = { viewModel.selectAiProvider(it) },
+                            onSaveCustomProvider = { viewModel.saveCustomAiProvider(it) },
+                            onDeleteCustomProvider = { viewModel.deleteCustomAiProvider(it) },
+                            onNotify = { msg -> viewModel.showNotification(msg) }
+                        )
                     }
                 }
             }
@@ -480,6 +556,7 @@ private fun StudioTabContent(
                         onApplyConfig = { viewModel.applyConfigToStudio() },
                         onRunLocalScript = { viewModel.runLocalPythonScript() },
                         onTriggerExport = { viewModel.triggerExport() },
+                        onExpandPathConstants = { viewModel.expandPathConstantsInEditor() },
                         onOpenInspector = { viewModel.openInspector(it) },
                         onLoadModelToTrainer = { file ->
                             viewModel.selectTrainingModel(file)

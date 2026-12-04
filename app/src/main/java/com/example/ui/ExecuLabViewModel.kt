@@ -16,7 +16,18 @@ import com.example.workspace.WorkspaceFile
 import com.example.workspace.WorkspaceFolder
 import com.example.workspace.WorkspaceManager
 import com.example.workspace.WorkspaceProject
+import android.util.Log
+import com.example.ai.AiProviderStore
+import com.example.ai.CustomAiProviderConfig
+import com.example.ai.ExecuLabAiAgent
+import com.example.ai.db.ChatMessageEntity
+import com.example.ai.db.ChatSessionEntity
+import com.example.ai.db.ProjectChatRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -128,6 +139,17 @@ data class ExecuLabUiState(
     val cameraActive: Boolean = false,
     val audioActive: Boolean = false,
     val audioEnergyBands: FloatArray = floatArrayOf(0.12f, 0.35f, 0.68f, 0.22f),
+    val isAiOverlayOpen: Boolean = false,
+    val chatSessions: List<ChatSessionEntity> = emptyList(),
+    val activeChatSessionId: String? = null,
+    val chatMessages: List<ChatMessageEntity> = emptyList(),
+    val hasMoreChatMessages: Boolean = false,
+    val isLoadingOlderMessages: Boolean = false,
+    val isAgentRunning: Boolean = false,
+    val agentStatusText: String? = null,
+    val chatError: String? = null,
+    val activeProviderId: String = AiProviderStore.FIREBASE_GEMINI_ID,
+    val customProviders: List<CustomAiProviderConfig> = emptyList(),
     val notificationMessage: String? = null
 )
 
@@ -135,6 +157,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     private val workspaceManager = WorkspaceManager(application)
     private val exportBridge = PythonExportBridge(application, workspaceManager)
     private val prefs = application.getSharedPreferences("execulab_prefs", Context.MODE_PRIVATE)
+    private val aiProviderStore = AiProviderStore(application)
+    private val chatRepository = ProjectChatRepository(application)
+    private val aiAgent = ExecuLabAiAgent(workspaceManager, aiProviderStore)
+    private var agentJob: Job? = null
+    private var lastSubmittedPrompt: String? = null
 
     private val _uiState = MutableStateFlow(ExecuLabUiState())
     val uiState: StateFlow<ExecuLabUiState> = _uiState.asStateFlow()
@@ -145,6 +172,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             val hw = ExecuTorchNativeEngine.probeHardware()
             val savedProjectName = prefs.getString("last_active_project", null)
             val initialProject = projects.find { it.name == savedProjectName } ?: projects.firstOrNull()
+            val providers = aiProviderStore.listProviders()
+            val activeProv = aiProviderStore.getActiveProviderId()
 
             _uiState.update {
                 it.copy(
@@ -152,7 +181,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     activeBackend = if (hw.vulkanSupported) "Vulkan GPU" else "XNNPACK CPU",
                     hasPublicStorageAccess = workspaceManager.hasPublicStoragePermission(),
                     workspaceRootPath = workspaceManager.getWorkspaceRoot().absolutePath,
-                    projectsList = projects
+                    projectsList = projects,
+                    customProviders = providers,
+                    activeProviderId = activeProv
                 )
             }
 
@@ -341,8 +372,16 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         workspaceManager.ensureProjectSubfolders(project.dir)
         prefs.edit().putString("last_active_project", project.name).apply()
 
-        // Completely reset native runtime state so zero weights/tensors leak from previous projects
+        // Completely reset native runtime state & cancel any previous project AI task
+        agentJob?.cancel()
+        agentJob = null
         ExecuTorchNativeEngine.reset()
+
+        val sessions = chatRepository.switchProjectDb(project)
+        val firstSessionId = sessions.firstOrNull()?.id
+        val initialMessagesPage = firstSessionId?.let {
+            chatRepository.loadLatestPage(it, ProjectChatRepository.PAGE_SIZE)
+        }
 
         val projects = workspaceManager.listProjects()
         val chosenFolder = targetFile?.folder ?: targetFolder ?: WorkspaceFolder.SCRIPTS
@@ -404,6 +443,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 validationSummary = null,
                 inferenceOutput = null,
                 batchResults = emptyList(),
+                chatSessions = sessions,
+                activeChatSessionId = firstSessionId,
+                chatMessages = initialMessagesPage?.messages ?: emptyList(),
+                hasMoreChatMessages = initialMessagesPage?.hasMoreOlder ?: false,
+                isLoadingOlderMessages = false,
+                isAgentRunning = false,
+                agentStatusText = null,
+                chatError = null,
                 currentTab = if (targetFile != null) AppTab.WORKSPACE else state.currentTab,
                 inspectorSheet = InspectorSheetType.NONE,
                 isFileSliderOpen = if (targetFile != null) false else state.isFileSliderOpen,
@@ -637,10 +684,34 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         return List(safeDim) { idx -> existing.getOrElse(idx) { 0.5f } }
     }
 
+    fun expandPathConstantsInEditor() {
+        val project = _uiState.value.activeProject ?: return
+        val file = _uiState.value.selectedFile ?: return
+        if (file.isBinary) return
+        val original = _uiState.value.editorText
+        val expanded = workspaceManager.expandPathConstantsInText(original, project)
+        if (expanded != original) {
+            _uiState.update {
+                it.copy(
+                    editorText = expanded,
+                    isDirty = true,
+                    validationResult = ValidationResult(true, -1, "Expanded path constants to full storage paths"),
+                    notificationMessage = "Expanded short path constants in ${file.name}"
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    notificationMessage = "Constants supported: /sdcard/, /ex/, /${project.name}/, ../"
+                )
+            }
+        }
+    }
+
     fun applyConfigToStudio() {
         val project = _uiState.value.activeProject ?: return
         val file = _uiState.value.selectedFile ?: return
-        val text = _uiState.value.editorText
+        val text = workspaceManager.expandPathConstantsInText(_uiState.value.editorText, project)
         if (!file.name.endsWith(".json", ignoreCase = true)) return
 
         try {
@@ -750,10 +821,15 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         openInspector(InspectorSheetType.EXPORT_BRIDGE)
 
         viewModelScope.launch {
-            val ok = exportBridge.runLocalPythonScript(_uiState.value.editorText, project) { line ->
+            val ok = exportBridge.runLocalPythonScript(
+                scriptContent = _uiState.value.editorText,
+                project = project,
+                scriptFile = file
+            ) { line ->
                 logs.add(line)
                 _uiState.update { it.copy(exportLogs = logs.toList()) }
             }
+            refreshWorkspaceFiles()
             _uiState.update {
                 it.copy(
                     isExporting = false,
@@ -921,7 +997,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 project = project,
                 outputModelName = file.name.substringBeforeLast(".") + "_vulkan.pte",
                 targetBackend = _uiState.value.preferredBackend,
-                remoteHost = _uiState.value.remoteHost
+                remoteHost = _uiState.value.remoteHost,
+                scriptFile = file
             ) { logLine ->
                 logs.add(logLine)
                 _uiState.update { it.copy(exportLogs = logs.toList()) }
@@ -1310,7 +1387,328 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         feedSensorTensor(bands)
     }
 
+    // --- Project-Local AI Assistant & Custom Round-Robin Providers ---
+
+    fun toggleAiOverlay() {
+        _uiState.update { it.copy(isAiOverlayOpen = !it.isAiOverlayOpen) }
+    }
+
+    fun closeAiOverlay() {
+        _uiState.update { it.copy(isAiOverlayOpen = false) }
+    }
+
+    fun createChatSession() {
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val nextNum = _uiState.value.chatSessions.size + 1
+            val created = chatRepository.createSession("${project.name} Session $nextNum")
+            val all = chatRepository.listSessions()
+            _uiState.update {
+                it.copy(
+                    chatSessions = all,
+                    activeChatSessionId = created.id,
+                    chatMessages = emptyList(),
+                    hasMoreChatMessages = false,
+                    chatError = null
+                )
+            }
+        }
+    }
+
+    fun selectChatSession(sessionId: String) {
+        if (sessionId == _uiState.value.activeChatSessionId) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val page = chatRepository.loadLatestPage(sessionId, ProjectChatRepository.PAGE_SIZE)
+            _uiState.update {
+                it.copy(
+                    activeChatSessionId = sessionId,
+                    chatMessages = page.messages,
+                    hasMoreChatMessages = page.hasMoreOlder,
+                    isLoadingOlderMessages = false,
+                    chatError = null
+                )
+            }
+        }
+    }
+
+    fun deleteChatSession(sessionId: String) {
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            chatRepository.deleteSession(sessionId)
+            var remaining = chatRepository.listSessions()
+            if (remaining.isEmpty()) {
+                chatRepository.createSession("${project.name} Session 1")
+                remaining = chatRepository.listSessions()
+            }
+            val nextId = if (_uiState.value.activeChatSessionId == sessionId) {
+                remaining.firstOrNull()?.id
+            } else {
+                _uiState.value.activeChatSessionId
+            }
+            val page = nextId?.let { chatRepository.loadLatestPage(it, ProjectChatRepository.PAGE_SIZE) }
+            _uiState.update {
+                it.copy(
+                    chatSessions = remaining,
+                    activeChatSessionId = nextId,
+                    chatMessages = page?.messages ?: emptyList(),
+                    hasMoreChatMessages = page?.hasMoreOlder ?: false
+                )
+            }
+        }
+    }
+
+    fun loadOlderChatMessages() {
+        val state = _uiState.value
+        val sessionId = state.activeChatSessionId ?: return
+        val firstId = state.chatMessages.firstOrNull()?.id ?: return
+        if (!state.hasMoreChatMessages || state.isLoadingOlderMessages) return
+
+        _uiState.update { it.copy(isLoadingOlderMessages = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val olderPage = chatRepository.loadOlderPage(
+                sessionId = sessionId,
+                beforeMessageId = firstId,
+                limit = ProjectChatRepository.PAGE_SIZE
+            )
+            _uiState.update { cur ->
+                if (cur.activeChatSessionId != sessionId) return@update cur
+                val existingIds = cur.chatMessages.map { it.id }.toHashSet()
+                val prepend = olderPage.messages.filter { it.id !in existingIds }
+                cur.copy(
+                    chatMessages = prepend + cur.chatMessages,
+                    hasMoreChatMessages = olderPage.hasMoreOlder,
+                    isLoadingOlderMessages = false
+                )
+            }
+        }
+    }
+
+    fun sendAiPrompt(rawPrompt: String) {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty() || _uiState.value.isAgentRunning) return
+        val project = _uiState.value.activeProject ?: return
+
+        lastSubmittedPrompt = prompt
+        agentJob?.cancel()
+        agentJob = viewModelScope.launch(Dispatchers.IO) {
+            var sessionId = _uiState.value.activeChatSessionId
+            if (sessionId == null) {
+                val created = chatRepository.createSession("${project.name} Session 1")
+                sessionId = created.id
+            }
+            val isFirstMessage = _uiState.value.chatMessages.isEmpty()
+            val userMsg = chatRepository.appendMessage(
+                sessionId = sessionId,
+                role = "user",
+                content = prompt,
+                autoTitleFromPrompt = if (isFirstMessage) prompt else null
+            )
+
+            val updatedSessionsAfterUser = chatRepository.listSessions()
+            _uiState.update { state ->
+                state.copy(
+                    activeChatSessionId = sessionId,
+                    chatSessions = updatedSessionsAfterUser,
+                    chatMessages = state.chatMessages + userMsg,
+                    isAgentRunning = true,
+                    agentStatusText = "Inspecting project manifest...",
+                    chatError = null
+                )
+            }
+
+            try {
+                val selectedFileRel = _uiState.value.selectedFile?.let { wf ->
+                    val rootPrefix = project.dir.canonicalPath.trimEnd('/') + "/"
+                    wf.file.canonicalPath.removePrefix(rootPrefix)
+                }
+
+                val result = aiAgent.runAgentTurn(
+                    project = project,
+                    activeOpenRelativePath = selectedFileRel,
+                    history = _uiState.value.chatMessages.dropLast(1),
+                    userPrompt = prompt,
+                    activeProviderId = _uiState.value.activeProviderId
+                ) { status ->
+                    _uiState.update { it.copy(agentStatusText = status) }
+                }
+
+                val assistantMsg = chatRepository.appendMessage(
+                    sessionId = sessionId,
+                    role = "assistant",
+                    content = result.reply,
+                    referencedFiles = result.referencedFiles,
+                    actionType = result.actionType,
+                    targetPath = result.targetPath,
+                    payloadContent = result.payloadContent,
+                    actionApplied = result.actionApplied,
+                    providerLabel = result.providerLabel
+                )
+                val updatedSessions = chatRepository.listSessions()
+                val refreshedProviders = aiProviderStore.listProviders()
+
+                _uiState.update { state ->
+                    state.copy(
+                        chatSessions = updatedSessions,
+                        chatMessages = state.chatMessages + assistantMsg,
+                        isAgentRunning = false,
+                        agentStatusText = null,
+                        customProviders = refreshedProviders
+                    )
+                }
+
+                if (result.actionApplied) {
+                    refreshWorkspaceFiles()
+                    val selected = _uiState.value.selectedFile
+                    if (selected != null && !selected.isBinary) {
+                        val rootPrefix = project.dir.canonicalPath.trimEnd('/') + "/"
+                        val openRel = selected.file.canonicalPath.removePrefix(rootPrefix)
+                        if (openRel == result.targetPath && selected.file.exists()) {
+                            val newBody = workspaceManager.readFile(selected)
+                            _uiState.update {
+                                it.copy(
+                                    editorText = newBody,
+                                    isDirty = false,
+                                    notificationMessage = "AI updated ${selected.name}"
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(notificationMessage = "AI saved ${result.targetPath ?: "file"} in ${project.name}")
+                            }
+                        }
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e("ExecuLabViewModel", "AI agent request timed out", e)
+                _uiState.update {
+                    it.copy(
+                        isAgentRunning = false,
+                        agentStatusText = null,
+                        chatError = "AI request timed out. Check network connection or retry."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("ExecuLabViewModel", "AI agent request failed", e)
+                _uiState.update {
+                    it.copy(
+                        isAgentRunning = false,
+                        agentStatusText = null,
+                        chatError = e.localizedMessage ?: "AI request failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryLastAiPrompt() {
+        val last = lastSubmittedPrompt ?: return
+        sendAiPrompt(last)
+    }
+
+    fun openFileFromAiChip(relativePath: String) {
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleaned = relativePath.trim().removePrefix("/proj/").trimStart('/')
+            val target = File(project.dir, cleaned).canonicalFile
+            val projRoot = project.dir.canonicalFile
+            if (!target.path.startsWith(projRoot.path) || !target.exists() || !target.isFile) {
+                _uiState.update { it.copy(notificationMessage = "File not found in ${project.name}: $cleaned") }
+                return@launch
+            }
+            val resolved = workspaceManager.resolveFilePathToProject(target.absolutePath)
+            if (resolved != null) {
+                selectFileInActiveProject(resolved.file)
+                _uiState.update {
+                    it.copy(
+                        isAiOverlayOpen = false,
+                        currentTab = AppTab.WORKSPACE
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveSnippetToProject(suggestedPath: String?, code: String) {
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val fileName = suggestedPath?.substringAfterLast('/')?.ifBlank { null }
+                ?: "ai_snippet_${System.currentTimeMillis()}.py"
+            val folder = suggestedPath?.let { path ->
+                val dirSeg = path.substringBefore('/', "")
+                WorkspaceFolder.values().find { it.dirName.equals(dirSeg, ignoreCase = true) }
+            } ?: workspaceManager.inferFolderForFileName(fileName)
+
+            val created = workspaceManager.createFile(project, folder, fileName, code)
+            workspaceManager.writeFile(created, code)
+            val updated = workspaceManager.listFiles(project, folder)
+            refreshModelAndDatasetLists()
+            refreshCrossProjectIndex()
+            _uiState.update {
+                it.copy(
+                    isAiOverlayOpen = false,
+                    currentTab = AppTab.WORKSPACE,
+                    activeFolder = folder,
+                    folderFiles = updated,
+                    selectedFile = created,
+                    inspectedBinaryMetadata = null,
+                    editorText = code,
+                    isDirty = false,
+                    notificationMessage = "Saved snippet to ${project.name}/${folder.dirName}/${created.name}"
+                )
+            }
+        }
+    }
+
+    fun selectAiProvider(providerId: String) {
+        aiProviderStore.setActiveProviderId(providerId)
+        _uiState.update {
+            it.copy(
+                activeProviderId = providerId,
+                chatError = null
+            )
+        }
+    }
+
+    fun saveCustomAiProvider(config: CustomAiProviderConfig) {
+        val updated = aiProviderStore.saveProvider(config)
+        aiProviderStore.setActiveProviderId(config.id)
+        _uiState.update {
+            it.copy(
+                customProviders = updated,
+                activeProviderId = config.id,
+                chatError = null,
+                notificationMessage = "Activated ${config.name} (${config.apiKeys.size} RR keys)"
+            )
+        }
+    }
+
+    fun deleteCustomAiProvider(providerId: String) {
+        val updated = aiProviderStore.deleteProvider(providerId)
+        val nextActive = aiProviderStore.getActiveProviderId()
+        _uiState.update {
+            it.copy(
+                customProviders = updated,
+                activeProviderId = nextActive,
+                notificationMessage = "Removed custom provider"
+            )
+        }
+    }
+
+    fun showNotification(message: String) {
+        _uiState.update { it.copy(notificationMessage = message) }
+    }
+
     fun clearNotification() {
         _uiState.update { it.copy(notificationMessage = null) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        agentJob?.cancel()
+        CoroutineScope(Dispatchers.IO).launch {
+            chatRepository.closeCurrent()
+        }
     }
 }

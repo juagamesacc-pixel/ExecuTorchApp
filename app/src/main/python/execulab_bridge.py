@@ -1,8 +1,245 @@
 import ast
+import builtins
 import contextlib
 import io
 import json
+import os
+import pathlib
+import re
 import sys
+import tokenize
+
+
+_PROJECT_ALIAS_RE = re.compile(r"^project\d+$")
+_SYSTEM_TOP_DIRS = frozenset({
+    "system", "vendor", "data", "dev", "proc", "sys", "etc",
+    "mnt", "product", "apex", "bin", "sbin", "lib", "usr", "tmp", "storage"
+})
+
+
+_ORIG_LISTDIR = os.listdir
+_ORIG_ISDIR = os.path.isdir
+_ORIG_ISABS = os.path.isabs
+_ORIG_NORMPATH = os.path.normpath
+_ORIG_JOIN = os.path.join
+_ORIG_GETCWD = os.getcwd
+
+
+def _collect_known_projects(workspace_dir: str, execulab_root: str, known_projects=None):
+    proj_names = set(known_projects or [])
+    ws = (workspace_dir or "").rstrip("/")
+    ex = (execulab_root or "").rstrip("/")
+    if ws:
+        proj_names.add(os.path.basename(ws))
+    if ex and _ORIG_ISDIR(ex):
+        try:
+            for entry in _ORIG_LISTDIR(ex):
+                if not entry.startswith(".") and _ORIG_ISDIR(_ORIG_JOIN(ex, entry)):
+                    proj_names.add(entry)
+        except OSError:
+            pass
+    return proj_names
+
+
+def _split_constant_path(
+    raw_path: str,
+    workspace_dir: str,
+    execulab_root: str = "",
+    sdcard_root: str = "/storage/emulated/0",
+    known_projects=None,
+) -> str:
+    if not isinstance(raw_path, str) or not raw_path.startswith("/") or raw_path.startswith("//"):
+        return raw_path
+
+    sd = (sdcard_root or "/storage/emulated/0").rstrip("/")
+    ws = (workspace_dir or "").rstrip("/")
+    ex = (execulab_root or (os.path.dirname(ws) if ws else f"{sd}/ExecuLab")).rstrip("/")
+
+    if isinstance(known_projects, (set, frozenset)):
+        proj_names = known_projects
+    else:
+        proj_names = _collect_known_projects(ws, ex, known_projects)
+
+    if raw_path == "/sdcard":
+        return sd
+    if raw_path.startswith("/sdcard/"):
+        return sd + raw_path[len("/sdcard"):]
+
+    if raw_path == "/ex":
+        return ex
+    if raw_path.startswith("/ex/"):
+        return ex + raw_path[len("/ex"):]
+
+    if ws:
+        if raw_path == "/proj":
+            return ws
+        if raw_path.startswith("/proj/"):
+            return ws + raw_path[len("/proj"):]
+
+    rest = raw_path[1:]
+    head, sep, tail = rest.partition("/")
+    if head and head not in _SYSTEM_TOP_DIRS:
+        if head in proj_names or _PROJECT_ALIAS_RE.fullmatch(head):
+            return f"{ex}/{head}" + (f"/{tail}" if sep else "")
+
+    return raw_path
+
+
+def _resolve_runtime_path(
+    path_arg,
+    workspace_dir: str,
+    execulab_root: str = "",
+    sdcard_root: str = "/storage/emulated/0",
+    known_projects=None,
+    orig_path_new=None,
+):
+    if isinstance(path_arg, int):
+        return path_arg
+    if isinstance(path_arg, os.PathLike):
+        raw = os.fspath(path_arg)
+        was_pathlike = True
+    elif isinstance(path_arg, str):
+        raw = path_arg
+        was_pathlike = False
+    else:
+        return path_arg
+
+    if not isinstance(raw, str) or not raw:
+        return path_arg
+
+    lower = raw.lower()
+    if "://" in raw and (lower.startswith("http://") or lower.startswith("https://") or lower.startswith("content://")):
+        return path_arg
+
+    expanded = _split_constant_path(
+        raw,
+        workspace_dir=workspace_dir,
+        execulab_root=execulab_root,
+        sdcard_root=sdcard_root,
+        known_projects=known_projects,
+    )
+
+    if expanded == raw and not _ORIG_ISABS(expanded):
+        # Resolve relative paths ("../...", "./...", "foo.csv") explicitly against active script cwd
+        if ".." in expanded or expanded.startswith("./") or expanded == ".":
+            had_trailing_slash = expanded.endswith("/") and len(expanded) > 1
+            joined = _ORIG_NORMPATH(_ORIG_JOIN(_ORIG_GETCWD(), expanded))
+            expanded = (joined + "/") if (had_trailing_slash and not joined.endswith("/")) else joined
+    elif ".." in expanded:
+        had_trailing_slash = expanded.endswith("/") and len(expanded) > 1
+        normed = _ORIG_NORMPATH(expanded)
+        expanded = (normed + "/") if (had_trailing_slash and not normed.endswith("/")) else normed
+
+    if expanded != raw:
+        if was_pathlike and orig_path_new is not None:
+            return orig_path_new(pathlib.PosixPath, expanded)
+        return expanded
+    return path_arg
+
+
+def _expand_literal_prefix(
+    inner: str,
+    workspace_dir: str,
+    execulab_root: str = "",
+    sdcard_root: str = "/storage/emulated/0",
+    known_projects=None,
+) -> str:
+    if not inner.startswith("/") or inner.startswith("//"):
+        return inner
+
+    # Handle f-strings ending an alias right before '{' e.g. f"/project1{sub}"
+    check_str = inner
+    replaced = _split_constant_path(
+        check_str,
+        workspace_dir=workspace_dir,
+        execulab_root=execulab_root,
+        sdcard_root=sdcard_root,
+        known_projects=known_projects,
+    )
+    if replaced != check_str:
+        return replaced
+
+    brace_idx = inner.find("{")
+    if brace_idx > 1:
+        head_part = inner[:brace_idx]
+        tail_part = inner[brace_idx:]
+        replaced_head = _split_constant_path(
+            head_part,
+            workspace_dir=workspace_dir,
+            execulab_root=execulab_root,
+            sdcard_root=sdcard_root,
+            known_projects=known_projects,
+        )
+        if replaced_head != head_part:
+            return replaced_head + tail_part
+
+    return inner
+
+
+def expand_path_constants_in_code(
+    source: str,
+    workspace_dir: str,
+    execulab_root: str = "",
+    sdcard_root: str = "/storage/emulated/0",
+    known_projects=None,
+) -> str:
+    """Safely rewrite quoted path constants (/sdcard/, /ex/, /project1/, etc.) inside Python string literals."""
+    try:
+        lines = source.splitlines(keepends=True)
+        if not lines:
+            return source
+
+        line_offsets = []
+        running = 0
+        for ln in lines:
+            line_offsets.append(running)
+            running += len(ln)
+
+        replacements = []
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for tok in tokens:
+            if tok.type != tokenize.STRING:
+                continue
+            tok_text = tok.string
+            i = 0
+            while i < len(tok_text) and tok_text[i] in "fFrRuUbB":
+                i += 1
+            prefix = tok_text[:i]
+            if "b" in prefix.lower():
+                continue
+
+            body = tok_text[i:]
+            quote = None
+            for q in ('"""', "'''", '"', "'"):
+                if body.startswith(q) and body.endswith(q) and len(body) >= 2 * len(q):
+                    quote = q
+                    break
+            if quote is None:
+                continue
+
+            inner = body[len(quote):-len(quote)]
+            expanded_inner = _expand_literal_prefix(
+                inner,
+                workspace_dir=workspace_dir,
+                execulab_root=execulab_root,
+                sdcard_root=sdcard_root,
+                known_projects=known_projects,
+            )
+            if expanded_inner != inner:
+                start_abs = line_offsets[tok.start[0] - 1] + tok.start[1]
+                end_abs = line_offsets[tok.end[0] - 1] + tok.end[1]
+                new_literal = prefix + quote + expanded_inner + quote
+                replacements.append((start_abs, end_abs, new_literal))
+
+        if not replacements:
+            return source
+
+        out = source
+        for start_abs, end_abs, new_literal in reversed(replacements):
+            out = out[:start_abs] + new_literal + out[end_abs:]
+        return out
+    except Exception:
+        return source
 
 
 def validate_python_ast(source: str) -> str:
@@ -98,12 +335,50 @@ def inspect_architecture_dims(source: str) -> str:
     })
 
 
-def run_script_sandbox(source: str, workspace_dir: str) -> str:
-    """Execute pure-Python preprocessing or torch.export dry-run scripts in Chaquopy and capture stdout."""
+def run_script_sandbox(
+    source: str,
+    workspace_dir: str,
+    script_path: str = "",
+    execulab_root: str = "",
+    sdcard_root: str = "/storage/emulated/0",
+    known_projects_json: str = "[]",
+) -> str:
+    """Execute Python script inside its real directory with path constant & relative '..' resolution."""
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
 
-    # Minimal lightweight torch/executorch inspection shim so torch.export templates execute cleanly on-device
+    try:
+        raw_known = json.loads(known_projects_json) if known_projects_json else []
+    except Exception:
+        raw_known = []
+
+    resolved_workspace = (workspace_dir or "").rstrip("/")
+    resolved_sdcard = (sdcard_root or "/storage/emulated/0").rstrip("/")
+    resolved_ex_root = (
+        execulab_root or (os.path.dirname(resolved_workspace) if resolved_workspace else f"{resolved_sdcard}/ExecuLab")
+    ).rstrip("/")
+
+    known_projects_set = frozenset(_collect_known_projects(resolved_workspace, resolved_ex_root, raw_known))
+
+    effective_script_path = script_path or os.path.join(resolved_workspace, "scripts", "script.py")
+    candidate_dir = os.path.dirname(os.path.abspath(effective_script_path)) if effective_script_path else resolved_workspace
+    if os.path.isdir(candidate_dir):
+        script_dir = candidate_dir
+    elif os.path.isdir(os.path.join(resolved_workspace, "scripts")):
+        script_dir = os.path.join(resolved_workspace, "scripts")
+    elif os.path.isdir(resolved_workspace):
+        script_dir = resolved_workspace
+    else:
+        script_dir = os.getcwd()
+
+    expanded_source = expand_path_constants_in_code(
+        source,
+        workspace_dir=resolved_workspace,
+        execulab_root=resolved_ex_root,
+        sdcard_root=resolved_sdcard,
+        known_projects=known_projects_set,
+    )
+
     class _ShimModule:
         def eval(self):
             return self
@@ -157,10 +432,15 @@ def run_script_sandbox(source: str, workspace_dir: str) -> str:
             backend = "VULK" if partitioner else "XNNP"
             return _ShimEdgeProg(backend)
 
-    # Expose lightweight shims only when desktop torch isn't installed
     sandbox_globals = {
         "__name__": "__main__",
-        "__workspace__": workspace_dir,
+        "__file__": effective_script_path,
+        "__workspace__": resolved_workspace,
+        "__execulab_root__": resolved_ex_root,
+        "__sdcard__": resolved_sdcard,
+        "SDCARD": resolved_sdcard,
+        "EXECULAB_ROOT": resolved_ex_root,
+        "PROJECT_DIR": resolved_workspace,
     }
     shim_modules = {
         "torch": _ShimTorch,
@@ -176,27 +456,114 @@ def run_script_sandbox(source: str, workspace_dir: str) -> str:
         ),
     }
 
+    orig_cwd = os.getcwd()
+    orig_sys_path = list(sys.path)
+    orig_builtins_open = builtins.open
+    orig_io_open = io.open
+    orig_path_new = pathlib.Path.__new__
+
+    def _rp(p):
+        return _resolve_runtime_path(
+            p,
+            workspace_dir=resolved_workspace,
+            execulab_root=resolved_ex_root,
+            sdcard_root=resolved_sdcard,
+            known_projects=known_projects_set,
+            orig_path_new=orig_path_new,
+        )
+
+    os_single_arg_fns = (
+        "listdir", "scandir", "walk", "makedirs", "mkdir",
+        "remove", "unlink", "rmdir", "stat", "lstat", "chdir"
+    )
+    os_two_arg_fns = ("rename", "replace")
+    os_path_fns = ("exists", "isfile", "isdir", "abspath", "realpath", "normpath", "getsize")
+
+    orig_os_fns = {fn: getattr(os, fn) for fn in os_single_arg_fns + os_two_arg_fns if hasattr(os, fn)}
+    orig_os_path_fns = {fn: getattr(os.path, fn) for fn in os_path_fns if hasattr(os.path, fn)}
+
+    def _wrapped_open(file, *args, **kwargs):
+        return orig_builtins_open(_rp(file), *args, **kwargs)
+
+    def _wrapped_io_open(file, *args, **kwargs):
+        return orig_io_open(_rp(file), *args, **kwargs)
+
+    def _wrapped_path_new(cls, *args, **kwargs):
+        if args:
+            args = (_rp(args[0]),) + args[1:]
+        return orig_path_new(cls, *args, **kwargs)
+
     injected_keys = []
     try:
+        os.chdir(script_dir)
+        for p_dir in (resolved_workspace, script_dir):
+            if p_dir and p_dir not in sys.path:
+                sys.path.insert(0, p_dir)
+
+        builtins.open = _wrapped_open
+        io.open = _wrapped_io_open
+        pathlib.Path.__new__ = _wrapped_path_new
+
+        for fn_name in os_single_arg_fns:
+            orig_fn = orig_os_fns.get(fn_name)
+            if orig_fn is not None:
+                def _make_single(f):
+                    def _w(p=".", *args, **kwargs):
+                        return f(_rp(p), *args, **kwargs)
+                    return _w
+                setattr(os, fn_name, _make_single(orig_fn))
+
+        for fn_name in os_two_arg_fns:
+            orig_fn = orig_os_fns.get(fn_name)
+            if orig_fn is not None:
+                def _make_double(f):
+                    def _w(src, dst, *args, **kwargs):
+                        return f(_rp(src), _rp(dst), *args, **kwargs)
+                    return _w
+                setattr(os, fn_name, _make_double(orig_fn))
+
+        for fn_name in os_path_fns:
+            orig_fn = orig_os_path_fns.get(fn_name)
+            if orig_fn is not None:
+                def _make_path_fn(f):
+                    def _w(p, *args, **kwargs):
+                        return f(_rp(p), *args, **kwargs)
+                    return _w
+                setattr(os.path, fn_name, _make_path_fn(orig_fn))
+
         for mod_name, mod_obj in shim_modules.items():
             if mod_name not in sys.modules:
                 sys.modules[mod_name] = mod_obj
                 injected_keys.append(mod_name)
 
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            exec(compile(source, "<execulab_script>", "exec"), sandbox_globals)
+            exec(compile(expanded_source, effective_script_path, "exec"), sandbox_globals)
 
         return json.dumps({
             "success": True,
             "stdout": stdout_buf.getvalue(),
             "stderr": stderr_buf.getvalue(),
+            "cwd": script_dir,
         })
     except Exception as exc:
         return json.dumps({
             "success": False,
             "stdout": stdout_buf.getvalue(),
             "stderr": stderr_buf.getvalue() + f"\n{type(exc).__name__}: {exc}",
+            "cwd": script_dir,
         })
     finally:
+        for fn_name, orig_fn in orig_os_fns.items():
+            setattr(os, fn_name, orig_fn)
+        for fn_name, orig_fn in orig_os_path_fns.items():
+            setattr(os.path, fn_name, orig_fn)
+        builtins.open = orig_builtins_open
+        io.open = orig_io_open
+        pathlib.Path.__new__ = orig_path_new
+        sys.path[:] = orig_sys_path
+        try:
+            os.chdir(orig_cwd)
+        except Exception:
+            pass
         for k in injected_keys:
             sys.modules.pop(k, None)
