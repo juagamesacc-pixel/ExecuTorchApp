@@ -60,6 +60,14 @@ data class WorkspaceFile(
                 lower.endsWith(".jpg") ||
                 lower.endsWith(".jpeg") ||
                 lower.endsWith(".webp") ||
+                lower.endsWith(".bmp") ||
+                lower.endsWith(".wav") ||
+                lower.endsWith(".mp3") ||
+                lower.endsWith(".m4a") ||
+                lower.endsWith(".aac") ||
+                lower.endsWith(".ogg") ||
+                lower.endsWith(".flac") ||
+                lower.endsWith(".3gp") ||
                 lower.endsWith(".pdf")
             ) return true
 
@@ -336,7 +344,9 @@ class WorkspaceManager(private val context: Context) {
         return when (folder) {
             WorkspaceFolder.MODELS -> lower.endsWith(".pte") || lower.endsWith(".bin") ||
                 lower.endsWith(".pt") || lower.endsWith(".pth") || lower.endsWith(".onnx") || lower.endsWith(".tflite")
-            WorkspaceFolder.DATASETS -> lower.endsWith(".csv")
+            WorkspaceFolder.DATASETS -> lower.endsWith(".csv") ||
+                com.example.engine.ModalityDatasetCodec.isImageFileName(fileName) ||
+                com.example.engine.ModalityDatasetCodec.isAudioFileName(fileName)
             WorkspaceFolder.CONFIGS -> lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
                 lower.endsWith(".ini") || lower.endsWith(".cfg") || lower.endsWith(".toml")
             WorkspaceFolder.SCRIPTS -> lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".sh")
@@ -347,7 +357,9 @@ class WorkspaceManager(private val context: Context) {
     fun inferFolderForFileName(fileName: String): WorkspaceFolder {
         val lower = fileName.lowercase()
         return when {
-            lower.endsWith(".csv") -> WorkspaceFolder.DATASETS
+            lower.endsWith(".csv") ||
+                com.example.engine.ModalityDatasetCodec.isImageFileName(fileName) ||
+                com.example.engine.ModalityDatasetCodec.isAudioFileName(fileName) -> WorkspaceFolder.DATASETS
             lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
                 lower.endsWith(".toml") || lower.endsWith(".ini") || lower.endsWith(".cfg") -> WorkspaceFolder.CONFIGS
             lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") -> WorkspaceFolder.SCRIPTS

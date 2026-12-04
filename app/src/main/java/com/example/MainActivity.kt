@@ -527,6 +527,9 @@ class MainActivity : ComponentActivity() {
                             onDeleteCustomProvider = { viewModel.deleteCustomAiProvider(it) },
                             onFetchModels = { viewModel.fetchModelsForActiveProvider() },
                             onSelectModel = { viewModel.selectModelForActiveProvider(it) },
+                            onUpdateChatSettings = { fontSp, padDp, marginDp ->
+                                viewModel.updateChatDisplaySettings(fontSp, padDp, marginDp)
+                            },
                             onNotify = { msg -> viewModel.showNotification(msg) }
                         )
                     }
@@ -575,8 +578,14 @@ private fun StudioTabContent(
                     TrainTestScreen(
                         uiState = uiState,
                         onSelectTrainingModel = { viewModel.selectTrainingModel(it) },
-                        onSelectDataset = { viewModel.selectTrainingDataset(it) },
-                        onSelectValDataset = { viewModel.selectValDataset(it) },
+                        onSelectTrainModalityDataset = { viewModel.selectTrainModalityDataset(it) },
+                        onSelectValModalityDataset = { viewModel.selectValModalityDataset(it) },
+                        onImportMediaUris = { uris, dsName, cls, isImg, target ->
+                            viewModel.importMediaUrisIntoDataset(uris, dsName, cls, isImg, target)
+                        },
+                        onImportFolderTree = { treeUri, dsName, fallbackCls, isImg, target ->
+                            viewModel.importFolderIntoDataset(treeUri, dsName, fallbackCls, isImg, target)
+                        },
                         onSetHyperparams = { ep, lr, bs -> viewModel.setTrainingHyperparams(ep, lr, bs) },
                         onSelectConfig = { viewModel.selectActiveConfigFile(it) },
                         onUpdateConfig = { viewModel.updateInteractiveConfig(it) },
@@ -604,7 +613,17 @@ private fun StudioTabContent(
                         onStopTextGeneration = { viewModel.stopTextGeneration() },
                         onUpdateManualInput = { idx, v -> viewModel.updateManualInput(idx, v) },
                         onRunManualInference = { viewModel.runManualInference() },
-                        onRunBatchInference = { viewModel.runCsvBatchInference(it) },
+                        onSelectInferenceBatchDataset = { viewModel.selectInferenceBatchDataset(it) },
+                        onRunModalityBatchInference = { viewModel.runModalityBatchInference(it) },
+                        onImportMediaUris = { uris, dsName, cls, isImg, target ->
+                            viewModel.importMediaUrisIntoDataset(uris, dsName, cls, isImg, target)
+                        },
+                        onImportFolderTree = { treeUri, dsName, fallbackCls, isImg, target ->
+                            viewModel.importFolderIntoDataset(treeUri, dsName, fallbackCls, isImg, target)
+                        },
+                        onPickInferenceImageUri = { viewModel.runInferenceOnPickedImageUri(it) },
+                        onPickInferenceAudioUri = { viewModel.runInferenceOnPickedAudioUri(it) },
+                        onRunSampleFromDataset = { ds, idx -> viewModel.runInferenceOnDatasetClipOrImage(ds, idx) },
                         onFeedSensorTensor = { viewModel.feedSensorTensor(it) },
                         onAudioBandsUpdated = { viewModel.setAudioEnergyBands(it) },
                         onOpenInspector = { viewModel.openInspector(it) }

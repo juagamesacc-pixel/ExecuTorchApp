@@ -10,6 +10,8 @@ import com.example.engine.EpochProgressCallback
 import com.example.engine.ExecuTorchNativeEngine
 import com.example.engine.HardwareTelemetry
 import com.example.engine.InferenceOutput
+import com.example.engine.ModalityDataset
+import com.example.engine.ModalityDatasetCodec
 import com.example.engine.ModelMetadata
 import com.example.engine.ModelTaskType
 import com.example.engine.PipelineConfig
@@ -76,7 +78,19 @@ enum class InferenceInputMode(val label: String) {
     CSV_BATCH("CSV Batch"),
     CAMERA("Vision / Cam"),
     AUDIO("Audio / Signal"),
-    TEXT_GENERATE("Sequence Gen")
+    TEXT_GENERATE("Sequence Gen");
+
+    fun displayLabelFor(taskType: ModelTaskType): String {
+        return when (this) {
+            CSV_BATCH -> when (taskType) {
+                ModelTaskType.IMAGE_VISION -> "Image Dataset"
+                ModelTaskType.AUDIO_SPECTRUM -> "Audio Dataset"
+                ModelTaskType.TEXT_GENERATION -> "Corpus Batch"
+                ModelTaskType.TABULAR_CLASSIFICATION -> "CSV Batch"
+            }
+            else -> label
+        }
+    }
 }
 
 data class EpochMetric(
@@ -92,7 +106,10 @@ data class BatchResultRow(
     val features: List<Float>,
     val predictedClass: Int,
     val confidence: Float,
-    val latencyMs: Float
+    val latencyMs: Float,
+    val sampleName: String = "#$index",
+    val targetClass: Int? = null,
+    val targetLabel: String? = null
 )
 
 data class ValidationSummary(
@@ -140,6 +157,7 @@ data class ExecuLabUiState(
     val remoteHost: String = "http://10.0.2.2:8000",
     val modelsList: List<WorkspaceFile> = emptyList(),
     val datasetsList: List<WorkspaceFile> = emptyList(),
+    val modalityDatasets: List<ModalityDataset> = emptyList(),
     val configsList: List<WorkspaceFile> = emptyList(),
     val selectedConfigFile: WorkspaceFile? = null,
     val activeConfig: PipelineConfig = PipelineConfig(),
@@ -147,6 +165,9 @@ data class ExecuLabUiState(
     val selectedTrainingModel: WorkspaceFile? = null,
     val selectedDataset: WorkspaceFile? = null,
     val selectedValDataset: WorkspaceFile? = null,
+    val selectedTrainModalityDataset: ModalityDataset? = null,
+    val selectedValModalityDataset: ModalityDataset? = null,
+    val selectedInferenceBatchDataset: ModalityDataset? = null,
     val epochs: Int = 25,
     val learningRate: Float = 0.05f,
     val batchSize: Int = 16,
@@ -168,6 +189,9 @@ data class ExecuLabUiState(
     val cameraActive: Boolean = false,
     val audioActive: Boolean = false,
     val audioEnergyBands: FloatArray = floatArrayOf(0.12f, 0.35f, 0.68f, 0.22f),
+    val pickedImagePreviewPath: String? = null,
+    val pickedImageSummary: String? = null,
+    val pickedAudioSummary: String? = null,
     val isAiOverlayOpen: Boolean = false,
     val chatSessions: List<ChatSessionEntity> = emptyList(),
     val activeChatSessionId: String? = null,
@@ -183,6 +207,9 @@ data class ExecuLabUiState(
     val fetchedModelsByProvider: Map<String, List<ProviderModelOption>> = emptyMap(),
     val isFetchingModels: Boolean = false,
     val modelFetchError: String? = null,
+    val chatFontSizeSp: Float = 12.5f,
+    val chatBubblePaddingDp: Float = 10f,
+    val chatBubbleMarginDp: Float = 8f,
     val notificationMessage: String? = null
 )
 
@@ -229,6 +256,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             val initialCatalog = mapOf(
                 AiProviderStore.FIREBASE_GEMINI_ID to sortProviderModelsFreeFirst(AiProviderStore.supportedGeminiModels())
             )
+            val savedFontSp = prefs.getFloat("chat_font_size_sp", 12.5f).coerceIn(10f, 20f)
+            val savedPaddingDp = prefs.getFloat("chat_bubble_padding_dp", 10f).coerceIn(4f, 22f)
+            val savedMarginDp = prefs.getFloat("chat_bubble_margin_dp", 8f).coerceIn(0f, 24f)
 
             _uiState.update {
                 it.copy(
@@ -240,7 +270,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     customProviders = providers,
                     activeProviderId = activeProv,
                     activeGeminiModel = activeGemini,
-                    fetchedModelsByProvider = initialCatalog
+                    fetchedModelsByProvider = initialCatalog,
+                    chatFontSizeSp = savedFontSp,
+                    chatBubblePaddingDp = savedPaddingDp,
+                    chatBubbleMarginDp = savedMarginDp
                 )
             }
 
@@ -455,6 +488,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val checkpoints = workspaceManager.listFiles(project, WorkspaceFolder.CHECKPOINTS)
         val allModels = models + checkpoints
         val datasets = workspaceManager.listFiles(project, WorkspaceFolder.DATASETS)
+        val datasetsDir = workspaceManager.getFolderDir(project, WorkspaceFolder.DATASETS)
+        val modalityDatasets = ModalityDatasetCodec.scanProjectDatasets(project, datasetsDir)
         val configs = workspaceManager.listFiles(project, WorkspaceFolder.CONFIGS).filter {
             it.name.endsWith(".json", ignoreCase = true) ||
                 it.name.endsWith(".yaml", ignoreCase = true) ||
@@ -509,6 +544,18 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             datasets.find { it.name.equals(cfgVal, ignoreCase = true) }
         } ?: datasets.firstOrNull { it.name.contains("val", ignoreCase = true) } ?: datasets.lastOrNull()
 
+        val matchedTrainMod = if (chosenFile != null && chosenFile.folder == WorkspaceFolder.DATASETS) {
+            modalityDatasets.find { it.rootFile.absolutePath == chosenFile.file.absolutePath }
+        } else {
+            rawParsedConfig.trainDatasetName?.let { cfgTrain ->
+                modalityDatasets.find { it.displayName.equals(cfgTrain, ignoreCase = true) }
+            } ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, rawParsedConfig.taskType, preferValidation = false)
+        }
+        val matchedValMod = rawParsedConfig.valDatasetName?.let { cfgVal ->
+            modalityDatasets.find { it.displayName.equals(cfgVal, ignoreCase = true) }
+        } ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, rawParsedConfig.taskType, preferValidation = true)
+            ?: matchedTrainMod
+
         val resolvedPrompts = if (rawParsedConfig.quickPrompts.isNotEmpty()) {
             rawParsedConfig.quickPrompts
         } else if (rawParsedConfig.taskType == ModelTaskType.TEXT_GENERATION && trainDataset != null) {
@@ -539,6 +586,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 isExporting = false,
                 modelsList = allModels,
                 datasetsList = datasets,
+                modalityDatasets = modalityDatasets,
                 configsList = configs,
                 selectedConfigFile = primaryConfigFile,
                 activeConfig = resolvedConfig,
@@ -549,6 +597,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 selectedInferenceModel = defaultModel,
                 selectedDataset = trainDataset,
                 selectedValDataset = valDataset,
+                selectedTrainModalityDataset = matchedTrainMod,
+                selectedValModalityDataset = matchedValMod,
+                selectedInferenceBatchDataset = matchedValMod ?: matchedTrainMod,
                 epochs = resolvedConfig.epochs,
                 learningRate = resolvedConfig.learningRate,
                 batchSize = resolvedConfig.batchSize,
@@ -565,6 +616,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 validationSummary = null,
                 inferenceOutput = null,
                 batchResults = emptyList(),
+                pickedImagePreviewPath = null,
+                pickedImageSummary = null,
+                pickedAudioSummary = null,
                 chatSessions = sessions,
                 activeChatSessionId = firstSessionId,
                 chatMessages = initialMessagesPage?.messages ?: emptyList(),
@@ -888,12 +942,21 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val parsed = PipelineConfig.parse(rawText, configFile.name, curMeta)
 
         val datasets = _uiState.value.datasetsList
+        val modalityDatasets = _uiState.value.modalityDatasets
         val matchedTrainDs = parsed.trainDatasetName?.let { name ->
             datasets.find { it.name.equals(name, ignoreCase = true) }
         } ?: _uiState.value.selectedDataset
         val matchedValDs = parsed.valDatasetName?.let { name ->
             datasets.find { it.name.equals(name, ignoreCase = true) }
         } ?: _uiState.value.selectedValDataset
+
+        val matchedTrainMod = parsed.trainDatasetName?.let { name ->
+            modalityDatasets.find { it.displayName.equals(name, ignoreCase = true) }
+        } ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, parsed.taskType, preferValidation = false)
+        val matchedValMod = parsed.valDatasetName?.let { name ->
+            modalityDatasets.find { it.displayName.equals(name, ignoreCase = true) }
+        } ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, parsed.taskType, preferValidation = true)
+            ?: matchedTrainMod
 
         val quickPrompts = if (parsed.quickPrompts.isNotEmpty()) {
             parsed.quickPrompts
@@ -950,6 +1013,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 remoteHost = finalConfig.remoteHost,
                 selectedDataset = matchedTrainDs,
                 selectedValDataset = matchedValDs,
+                selectedTrainModalityDataset = matchedTrainMod,
+                selectedValModalityDataset = matchedValMod,
+                selectedInferenceBatchDataset = matchedValMod ?: matchedTrainMod,
                 selectedTrainingModel = resolvedModel,
                 selectedInferenceModel = resolvedInfModel,
                 inspectedBinaryMetadata = builtMeta ?: state.inspectedBinaryMetadata,
@@ -987,6 +1053,34 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             } else {
                 state.inputMode
             }
+
+            val nextTrainMod = if (taskChanged) {
+                val curTrain = state.selectedTrainModalityDataset
+                if (curTrain != null && curTrain.kind.taskType == updated.taskType) {
+                    curTrain
+                } else {
+                    ModalityDatasetCodec.firstMatchingForTask(state.modalityDatasets, updated.taskType, preferValidation = false)
+                }
+            } else {
+                state.selectedTrainModalityDataset
+            }
+            val nextValMod = if (taskChanged) {
+                val curVal = state.selectedValModalityDataset
+                if (curVal != null && curVal.kind.taskType == updated.taskType) {
+                    curVal
+                } else {
+                    ModalityDatasetCodec.firstMatchingForTask(state.modalityDatasets, updated.taskType, preferValidation = true)
+                        ?: nextTrainMod
+                }
+            } else {
+                state.selectedValModalityDataset
+            }
+            val nextBatchMod = if (taskChanged) {
+                nextValMod ?: nextTrainMod
+            } else {
+                state.selectedInferenceBatchDataset
+            }
+
             state.copy(
                 activeConfig = updated,
                 configDirtyFromUi = true,
@@ -997,6 +1091,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 generationTemperature = updated.temperature,
                 generationMaxChars = updated.maxTokens,
                 inputMode = nextMode,
+                selectedTrainModalityDataset = nextTrainMod,
+                selectedValModalityDataset = nextValMod,
+                selectedInferenceBatchDataset = nextBatchMod,
+                batchResults = if (taskChanged) emptyList() else state.batchResults,
+                validationSummary = if (taskChanged) null else state.validationSummary,
                 cameraActive = nextMode == InferenceInputMode.CAMERA,
                 audioActive = nextMode == InferenceInputMode.AUDIO
             )
@@ -1019,8 +1118,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 temperature = _uiState.value.generationTemperature,
                 maxTokens = _uiState.value.generationMaxChars,
                 seedPrompt = _uiState.value.textPromptSeed,
-                trainDatasetName = _uiState.value.selectedDataset?.name,
-                valDatasetName = _uiState.value.selectedValDataset?.name,
+                trainDatasetName = _uiState.value.selectedTrainModalityDataset?.displayName ?: _uiState.value.selectedDataset?.name,
+                valDatasetName = _uiState.value.selectedValModalityDataset?.displayName ?: _uiState.value.selectedValDataset?.name,
                 defaultInferenceMode = _uiState.value.inputMode
             )
             val serialized = if (targetFile.name.endsWith(".yaml", ignoreCase = true) ||
@@ -1267,6 +1366,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val checkpoints = withContext(Dispatchers.IO) { workspaceManager.listFiles(project, WorkspaceFolder.CHECKPOINTS) }
         val allModels = models + checkpoints
         val datasets = withContext(Dispatchers.IO) { workspaceManager.listFiles(project, WorkspaceFolder.DATASETS) }
+        val modalityDatasets = withContext(Dispatchers.IO) {
+            val dir = workspaceManager.getFolderDir(project, WorkspaceFolder.DATASETS)
+            ModalityDatasetCodec.scanProjectDatasets(project, dir)
+        }
         val configs = withContext(Dispatchers.IO) {
             workspaceManager.listFiles(project, WorkspaceFolder.CONFIGS).filter { isConfigFileName(it.name) }
         }
@@ -1280,6 +1383,13 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 ?: datasets.firstOrNull()
             val validValDs = datasets.find { it.file.absolutePath == state.selectedValDataset?.file?.absolutePath }
                 ?: datasets.lastOrNull()
+            val validTrainMod = modalityDatasets.find { it.id == state.selectedTrainModalityDataset?.id }
+                ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, state.activeConfig.taskType, preferValidation = false)
+            val validValMod = modalityDatasets.find { it.id == state.selectedValModalityDataset?.id }
+                ?: ModalityDatasetCodec.firstMatchingForTask(modalityDatasets, state.activeConfig.taskType, preferValidation = true)
+                ?: validTrainMod
+            val validBatchMod = modalityDatasets.find { it.id == state.selectedInferenceBatchDataset?.id }
+                ?: validValMod ?: validTrainMod
             val validCfg = configs.find { it.file.absolutePath == state.selectedConfigFile?.file?.absolutePath }
                 ?: configs.find { it.name.equals("pipeline_config.json", ignoreCase = true) }
                 ?: configs.firstOrNull()
@@ -1287,12 +1397,16 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             state.copy(
                 modelsList = allModels,
                 datasetsList = datasets,
+                modalityDatasets = modalityDatasets,
                 configsList = configs,
                 selectedConfigFile = validCfg,
                 selectedTrainingModel = validTrainModel,
                 selectedInferenceModel = validInfModel,
                 selectedDataset = validTrainDs,
-                selectedValDataset = validValDs
+                selectedValDataset = validValDs,
+                selectedTrainModalityDataset = validTrainMod,
+                selectedValModalityDataset = validValMod,
+                selectedInferenceBatchDataset = validBatchMod
             )
         }
     }
@@ -1340,6 +1454,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(file)
             return
         }
+        val matched = _uiState.value.modalityDatasets.find { it.rootFile.absolutePath == file.file.absolutePath }
         val cfg = _uiState.value.activeConfig
         _uiState.update { state ->
             val refreshedPrompts = if (cfg.taskType == ModelTaskType.TEXT_GENERATION && cfg.quickPrompts.isEmpty()) {
@@ -1349,6 +1464,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             }
             state.copy(
                 selectedDataset = file,
+                selectedTrainModalityDataset = matched ?: state.selectedTrainModalityDataset,
                 activeConfig = state.activeConfig.copy(
                     trainDatasetName = file.name,
                     quickPrompts = refreshedPrompts
@@ -1362,11 +1478,217 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(file)
             return
         }
+        val matched = _uiState.value.modalityDatasets.find { it.rootFile.absolutePath == file.file.absolutePath }
         _uiState.update {
             it.copy(
                 selectedValDataset = file,
+                selectedValModalityDataset = matched ?: it.selectedValModalityDataset,
                 activeConfig = it.activeConfig.copy(valDatasetName = file.name)
             )
+        }
+    }
+
+    fun selectTrainModalityDataset(dataset: ModalityDataset) {
+        val matchingFile = _uiState.value.datasetsList.find { it.file.absolutePath == dataset.rootFile.absolutePath }
+        val cfg = _uiState.value.activeConfig
+        _uiState.update { state ->
+            val refreshedPrompts = if (cfg.taskType == ModelTaskType.TEXT_GENERATION &&
+                dataset.rootFile.isFile &&
+                cfg.quickPrompts.isEmpty()
+            ) {
+                CharSequenceCodec.extractQuickPromptsFromDataset(dataset.rootFile)
+            } else {
+                cfg.quickPrompts
+            }
+            val updatedLabels = if ((dataset.isImage || dataset.isAudio) && dataset.classLabels.isNotEmpty()) {
+                dataset.classLabels
+            } else {
+                state.activeConfig.classLabels
+            }
+            state.copy(
+                selectedTrainModalityDataset = dataset,
+                selectedDataset = matchingFile ?: state.selectedDataset,
+                activeConfig = state.activeConfig.copy(
+                    trainDatasetName = dataset.displayName,
+                    quickPrompts = refreshedPrompts,
+                    classLabels = updatedLabels
+                )
+            )
+        }
+    }
+
+    fun selectValModalityDataset(dataset: ModalityDataset) {
+        val matchingFile = _uiState.value.datasetsList.find { it.file.absolutePath == dataset.rootFile.absolutePath }
+        _uiState.update { state ->
+            state.copy(
+                selectedValModalityDataset = dataset,
+                selectedValDataset = matchingFile ?: state.selectedValDataset,
+                activeConfig = state.activeConfig.copy(valDatasetName = dataset.displayName)
+            )
+        }
+    }
+
+    fun selectInferenceBatchDataset(dataset: ModalityDataset) {
+        _uiState.update {
+            it.copy(
+                selectedInferenceBatchDataset = dataset,
+                batchResults = emptyList()
+            )
+        }
+    }
+
+    fun importMediaUrisIntoDataset(
+        uris: List<Uri>,
+        datasetName: String,
+        classLabel: String,
+        isImage: Boolean,
+        assignTarget: String
+    ) {
+        if (uris.isEmpty()) return
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val datasetsDir = workspaceManager.getFolderDir(project, WorkspaceFolder.DATASETS)
+            val importedCount = ModalityDatasetCodec.importMediaUrisToDataset(
+                context = getApplication(),
+                datasetsRoot = datasetsDir,
+                datasetName = datasetName,
+                classLabel = classLabel,
+                uris = uris,
+                isImage = isImage
+            )
+            if (importedCount > 0) {
+                val scanned = ModalityDatasetCodec.scanProjectDatasets(project, datasetsDir)
+                val targetFolder = File(datasetsDir, datasetName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
+                    if (isImage) "image_dataset" else "audio_dataset"
+                })
+                val targetDs = scanned.find { it.rootFile.absolutePath == targetFolder.absolutePath }
+                refreshModelAndDatasetLists()
+                refreshCrossProjectIndex()
+                _uiState.update { state ->
+                    val labels = if (targetDs != null && targetDs.classLabels.isNotEmpty()) {
+                        targetDs.classLabels
+                    } else {
+                        state.activeConfig.classLabels
+                    }
+                    state.copy(
+                        modalityDatasets = scanned,
+                        selectedTrainModalityDataset = if (assignTarget == "train" && targetDs != null) targetDs else state.selectedTrainModalityDataset,
+                        selectedValModalityDataset = if (assignTarget == "val" && targetDs != null) targetDs else state.selectedValModalityDataset,
+                        selectedInferenceBatchDataset = if ((assignTarget == "batch" || state.selectedInferenceBatchDataset == null) && targetDs != null) targetDs else state.selectedInferenceBatchDataset,
+                        activeConfig = state.activeConfig.copy(
+                            classLabels = labels,
+                            trainDatasetName = if (assignTarget == "train" && targetDs != null) targetDs.displayName else state.activeConfig.trainDatasetName,
+                            valDatasetName = if (assignTarget == "val" && targetDs != null) targetDs.displayName else state.activeConfig.valDatasetName
+                        ),
+                        notificationMessage = "Added $importedCount ${if (isImage) "images" else "audio clips"} to '${targetDs?.displayName ?: datasetName}' ($classLabel)"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(notificationMessage = "No ${if (isImage) "images" else "audio files"} could be imported")
+                }
+            }
+        }
+    }
+
+    fun importFolderIntoDataset(
+        treeUri: Uri,
+        datasetName: String,
+        fallbackClassLabel: String,
+        isImage: Boolean,
+        assignTarget: String
+    ) {
+        val project = _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val datasetsDir = workspaceManager.getFolderDir(project, WorkspaceFolder.DATASETS)
+            val importedCount = ModalityDatasetCodec.importDocumentTreeToDataset(
+                context = getApplication(),
+                datasetsRoot = datasetsDir,
+                treeUri = treeUri,
+                datasetName = datasetName,
+                fallbackClassLabel = fallbackClassLabel,
+                expectImages = isImage
+            )
+            if (importedCount > 0) {
+                val scanned = ModalityDatasetCodec.scanProjectDatasets(project, datasetsDir)
+                val safeName = datasetName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
+                    if (isImage) "image_dataset" else "audio_dataset"
+                }
+                val targetDs = scanned.find { it.rootFile.absolutePath == File(datasetsDir, safeName).absolutePath }
+                refreshModelAndDatasetLists()
+                refreshCrossProjectIndex()
+                _uiState.update { state ->
+                    val labels = if (targetDs != null && targetDs.classLabels.isNotEmpty()) {
+                        targetDs.classLabels
+                    } else {
+                        state.activeConfig.classLabels
+                    }
+                    state.copy(
+                        modalityDatasets = scanned,
+                        selectedTrainModalityDataset = if (assignTarget == "train" && targetDs != null) targetDs else state.selectedTrainModalityDataset,
+                        selectedValModalityDataset = if (assignTarget == "val" && targetDs != null) targetDs else state.selectedValModalityDataset,
+                        selectedInferenceBatchDataset = if ((assignTarget == "batch" || state.selectedInferenceBatchDataset == null) && targetDs != null) targetDs else state.selectedInferenceBatchDataset,
+                        activeConfig = state.activeConfig.copy(
+                            classLabels = labels,
+                            trainDatasetName = if (assignTarget == "train" && targetDs != null) targetDs.displayName else state.activeConfig.trainDatasetName,
+                            valDatasetName = if (assignTarget == "val" && targetDs != null) targetDs.displayName else state.activeConfig.valDatasetName
+                        ),
+                        notificationMessage = "Imported $importedCount ${if (isImage) "images" else "audio files"} (${targetDs?.classLabels?.size ?: 1} classes)"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(notificationMessage = "No ${if (isImage) "image" else "audio"} files found in selected folder")
+                }
+            }
+        }
+    }
+
+    private fun resolveModalityDatasetCsv(
+        project: WorkspaceProject,
+        dataset: ModalityDataset,
+        meta: ModelMetadata?,
+        maxSamples: Int = 0
+    ): Pair<File?, List<String>> {
+        val cfg = _uiState.value.activeConfig
+        val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+        val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
+
+        return when {
+            dataset.isImage || dataset.isAudio -> {
+                val safeName = dataset.displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val encodedFile = File(cacheDir, "encoded_${dataset.kind.name.lowercase(Locale.US)}_${safeName}_d${expectedInDim}.csv")
+                val res = ModalityDatasetCodec.encodeModalityDatasetToCsv(
+                    context = getApplication(),
+                    project = project,
+                    dataset = dataset,
+                    destCsv = encodedFile,
+                    targetDim = expectedInDim,
+                    config = cfg,
+                    maxSamples = maxSamples
+                )
+                if (res != null && res.sampleCount > 0) {
+                    res.csvFile to res.discoveredLabels
+                } else {
+                    null to emptyList()
+                }
+            }
+
+            cfg.isGenerativeCapable(meta) &&
+                CharSequenceCodec.isSentenceTextFile(dataset.rootFile, expectedInDim) -> {
+                val vocab = cfg.effectiveVocab
+                val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
+                val encodedFile = File(cacheDir, "encoded_${dataset.rootFile.nameWithoutExtension}_ctx${ctxLen}_v${vocab.length}.csv")
+                val count = CharSequenceCodec.encodeSentenceDatasetToCsv(
+                    sourceFile = dataset.rootFile,
+                    destNumericCsv = encodedFile,
+                    contextLen = ctxLen,
+                    customVocab = vocab
+                )
+                (if (count > 0) encodedFile else null) to emptyList()
+            }
+
+            else -> dataset.rootFile to emptyList()
         }
     }
 
@@ -1402,8 +1724,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(notificationMessage = "No .pte model in ${project.name}") }
             return
         }
-        val dataset = _uiState.value.selectedDataset ?: run {
-            _uiState.update { it.copy(notificationMessage = "No training CSV dataset in ${project.name}") }
+        val dataset = _uiState.value.selectedTrainModalityDataset ?: run {
+            val taskLbl = _uiState.value.activeConfig.taskType.label
+            _uiState.update { it.copy(notificationMessage = "Select or import a $taskLbl dataset first") }
             return
         }
         if (model.projectName != project.name || dataset.projectName != project.name) return
@@ -1416,7 +1739,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 isTraining = true,
                 epochMetrics = emptyList(),
                 validationSummary = null,
-                notificationMessage = "Training started in ${project.name}: ${model.name}"
+                notificationMessage = "Training started in ${project.name}: ${model.name} on ${dataset.displayName}"
             )
         }
 
@@ -1433,16 +1756,24 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 return@launch
             }
 
-            val resolvedDatasetFile = resolveDatasetFileForEngine(project, dataset, meta)
+            val (resolvedDatasetFile, discoveredLabels) = resolveModalityDatasetCsv(project, dataset, meta)
             if (resolvedDatasetFile == null) {
                 _uiState.update {
                     it.copy(
                         isTraining = false,
                         inspectedBinaryMetadata = meta,
-                        notificationMessage = "No valid sentences found in ${dataset.name}"
+                        notificationMessage = "No valid samples decoded from ${dataset.displayName}"
                     )
                 }
                 return@launch
+            }
+
+            if (discoveredLabels.isNotEmpty()) {
+                _uiState.update { state ->
+                    if (state.activeConfig.classLabels.isEmpty()) {
+                        state.copy(activeConfig = state.activeConfig.copy(classLabels = discoveredLabels))
+                    } else state
+                }
             }
 
             val metricsList = mutableListOf<EpochMetric>()
@@ -1538,7 +1869,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     fun evaluateValidationDataset() {
         val project = _uiState.value.activeProject ?: return
-        val valDataset = _uiState.value.selectedValDataset ?: _uiState.value.selectedDataset ?: return
+        val valDataset = _uiState.value.selectedValModalityDataset ?: _uiState.value.selectedTrainModalityDataset ?: run {
+            _uiState.update { it.copy(notificationMessage = "Select or import a validation dataset first") }
+            return
+        }
         val model = _uiState.value.selectedTrainingModel
         if (valDataset.projectName != project.name) return
 
@@ -1550,17 +1884,17 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             }
 
             val expectedInDim = (loadedMeta?.inputDim ?: _uiState.value.activeConfig.inputDim).coerceIn(1, 512)
-            val resolvedFile = resolveDatasetFileForEngine(project, valDataset, loadedMeta)
+            val evalLimit = _uiState.value.activeConfig.maxEvalSamples
+            val (resolvedFile, _) = resolveModalityDatasetCsv(project, valDataset, loadedMeta, maxSamples = evalLimit)
             val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
             if (lines.isEmpty()) {
-                _uiState.update { it.copy(notificationMessage = "No valid rows found in ${valDataset.name}") }
+                _uiState.update { it.copy(notificationMessage = "No valid samples found in ${valDataset.displayName}") }
                 return@launch
             }
 
             val firstTokens = lines[0].split(",")
             val hasHeader = firstTokens.firstOrNull()?.trim()?.toFloatOrNull() == null
             val allDataRows = if (hasHeader) lines.drop(1) else lines
-            val evalLimit = _uiState.value.activeConfig.maxEvalSamples
             val dataRows = if (evalLimit > 0) allDataRows.take(evalLimit) else allDataRows
 
             var correct = 0
@@ -1587,7 +1921,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
             if (evaluatedCount == 0) {
                 _uiState.update {
-                    it.copy(notificationMessage = "No valid rows (${expectedInDim}+1 cols) in ${valDataset.name}")
+                    it.copy(notificationMessage = "No valid samples (${expectedInDim}+1 dims) in ${valDataset.displayName}")
                 }
                 return@launch
             }
@@ -1838,11 +2172,23 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun runCsvBatchInference(dataset: WorkspaceFile) {
-        if (dataset.projectName != _uiState.value.activeProject?.name) {
-            requestOpenFileAcrossProjects(dataset)
-            return
-        }
+        val mod = _uiState.value.modalityDatasets.find { it.rootFile.absolutePath == dataset.file.absolutePath }
+            ?: ModalityDataset(
+                id = dataset.file.absolutePath,
+                displayName = dataset.name,
+                projectName = dataset.projectName,
+                kind = com.example.engine.DatasetKind.TABULAR_CSV,
+                rootFile = dataset.file,
+                sampleCount = 0,
+                classLabels = emptyList(),
+                summary = ""
+            )
+        runModalityBatchInference(mod)
+    }
+
+    fun runModalityBatchInference(dataset: ModalityDataset) {
         val project = _uiState.value.activeProject ?: return
+        if (dataset.projectName != project.name) return
         val infModel = _uiState.value.selectedInferenceModel
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBatchEvaluating = true) }
@@ -1851,22 +2197,84 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             } else {
                 _uiState.value.inspectedBinaryMetadata
             }
-            val expectedInDim = (meta?.inputDim ?: _uiState.value.activeConfig.inputDim).coerceIn(1, 512)
-            val resolvedFile = resolveDatasetFileForEngine(project, dataset, meta)
-            val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
-            val hasHeader = lines.firstOrNull()?.split(",")?.firstOrNull()?.trim()?.toFloatOrNull() == null
-            val dataRows = if (hasHeader) lines.drop(1) else lines
+            val cfg = _uiState.value.activeConfig
+            val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
             val results = mutableListOf<BatchResultRow>()
 
-            dataRows.take(50).forEachIndexed { index, line ->
-                val tokens = line.split(",")
-                if (tokens.size >= expectedInDim) {
-                    val floats = tokens.take(expectedInDim).mapNotNull { it.trim().toFloatOrNull() }
-                    if (floats.size == expectedInDim) {
-                        val out = ExecuTorchNativeEngine.executeInference(floats.toFloatArray(), _uiState.value.preferredBackend)
+            if (dataset.isImage || dataset.isAudio) {
+                val (samples, discoveredLabels) = ModalityDatasetCodec.resolveSamples(dataset, cfg.classLabels, project.dir)
+                if (discoveredLabels.isNotEmpty() && cfg.classLabels.isEmpty()) {
+                    _uiState.update { st -> st.copy(activeConfig = st.activeConfig.copy(classLabels = discoveredLabels)) }
+                }
+                samples.take(60).forEachIndexed { idx, sample ->
+                    val features = if (dataset.isImage) {
+                        ModalityDatasetCodec.extractImageFeaturesFromFile(
+                            file = sample.file,
+                            targetDim = expectedInDim,
+                            scale = cfg.imageScale,
+                            colorMode = cfg.imageColorMode
+                        )
+                    } else {
+                        ModalityDatasetCodec.extractAudioFeaturesFromFile(
+                            context = getApplication(),
+                            file = sample.file,
+                            targetDim = expectedInDim,
+                            gain = cfg.audioGain
+                        )
+                    }
+                    if (features != null && features.size == expectedInDim) {
+                        val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
                         val pred = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
                         val conf = out.probabilities.getOrNull(pred) ?: 0.0f
-                        results.add(BatchResultRow(index + 1, floats, pred, conf, out.latencyMs))
+                        results.add(
+                            BatchResultRow(
+                                index = idx + 1,
+                                features = features.toList(),
+                                predictedClass = pred,
+                                confidence = conf,
+                                latencyMs = out.latencyMs,
+                                sampleName = sample.displayName,
+                                targetClass = sample.labelIndex,
+                                targetLabel = sample.className
+                            )
+                        )
+                    }
+                }
+            } else {
+                val wsFile = WorkspaceFile(
+                    name = dataset.displayName,
+                    projectName = dataset.projectName,
+                    folder = WorkspaceFolder.DATASETS,
+                    file = dataset.rootFile,
+                    sizeBytes = dataset.rootFile.length(),
+                    lastModified = dataset.rootFile.lastModified()
+                )
+                val resolvedFile = resolveDatasetFileForEngine(project, wsFile, meta)
+                val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
+                val hasHeader = lines.firstOrNull()?.split(",")?.firstOrNull()?.trim()?.toFloatOrNull() == null
+                val dataRows = if (hasHeader) lines.drop(1) else lines
+
+                dataRows.take(50).forEachIndexed { index, line ->
+                    val tokens = line.split(",")
+                    if (tokens.size >= expectedInDim) {
+                        val floats = tokens.take(expectedInDim).mapNotNull { it.trim().toFloatOrNull() }
+                        val tgt = tokens.getOrNull(expectedInDim)?.trim()?.toIntOrNull()
+                        if (floats.size == expectedInDim) {
+                            val out = ExecuTorchNativeEngine.executeInference(floats.toFloatArray(), _uiState.value.preferredBackend)
+                            val pred = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
+                            val conf = out.probabilities.getOrNull(pred) ?: 0.0f
+                            results.add(
+                                BatchResultRow(
+                                    index = index + 1,
+                                    features = floats,
+                                    predictedClass = pred,
+                                    confidence = conf,
+                                    latencyMs = out.latencyMs,
+                                    sampleName = "Row ${index + 1}",
+                                    targetClass = tgt
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -1875,8 +2283,131 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     batchResults = results,
                     isBatchEvaluating = false,
-                    notificationMessage = "Evaluated ${results.size} batch rows"
+                    notificationMessage = "Evaluated ${results.size} samples from ${dataset.displayName}"
                 )
+            }
+        }
+    }
+
+    fun runInferenceOnPickedImageUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val cfg = _uiState.value.activeConfig
+        viewModelScope.launch(Dispatchers.IO) {
+            val infModel = _uiState.value.selectedInferenceModel
+            val meta = if (infModel != null && !_uiState.value.isTraining) {
+                ensureNativeModelLoaded(infModel)
+            } else {
+                _uiState.value.inspectedBinaryMetadata
+            }
+            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val bmp = ModalityDatasetCodec.decodeBoundedBitmapFromUri(ctx, uri, maxEdgePx = 256)
+            if (bmp == null) {
+                _uiState.update { it.copy(notificationMessage = "Failed to decode selected image") }
+                return@launch
+            }
+            val previewFile = File(ctx.cacheDir, "picked_vision_preview.jpg")
+            try {
+                FileOutputStream(previewFile).use { fos ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+                }
+            } catch (_: Exception) {
+            }
+            val features = ModalityDatasetCodec.extractBitmapFeatures(
+                bitmap = bmp,
+                targetDim = targetDim,
+                scale = cfg.imageScale,
+                colorMode = cfg.imageColorMode
+            )
+            val dimsLabel = "${bmp.width}×${bmp.height}"
+            bmp.recycle()
+
+            val fileName = ModalityDatasetCodec.queryDisplayName(ctx, uri)
+            val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+            _uiState.update {
+                it.copy(
+                    inferenceOutput = out,
+                    activeBackend = out.activeBackend,
+                    pickedImagePreviewPath = previewFile.absolutePath,
+                    pickedImageSummary = "$fileName ($dimsLabel · ${cfg.imageColorMode})"
+                )
+            }
+        }
+    }
+
+    fun runInferenceOnPickedAudioUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val cfg = _uiState.value.activeConfig
+        viewModelScope.launch(Dispatchers.IO) {
+            val infModel = _uiState.value.selectedInferenceModel
+            val meta = if (infModel != null && !_uiState.value.isTraining) {
+                ensureNativeModelLoaded(infModel)
+            } else {
+                _uiState.value.inspectedBinaryMetadata
+            }
+            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val fileName = ModalityDatasetCodec.queryDisplayName(ctx, uri)
+            val decoded = ModalityDatasetCodec.decodeAudioUri(ctx, uri)
+            if (decoded == null) {
+                _uiState.update { it.copy(notificationMessage = "Unable to decode audio file '$fileName'") }
+                return@launch
+            }
+            val bands = ModalityDatasetCodec.computeAudioBands(decoded.samples, decoded.samples.size, cfg.audioGain)
+            val features = ModalityDatasetCodec.extractAudioFeatures(decoded.samples, decoded.samples.size, targetDim, cfg.audioGain)
+            val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+            _uiState.update {
+                it.copy(
+                    audioEnergyBands = bands,
+                    inferenceOutput = out,
+                    activeBackend = out.activeBackend,
+                    pickedAudioSummary = "$fileName · ${String.format(Locale.US, "%.1fs", decoded.durationSec)} · ${decoded.sampleRateHz / 1000}kHz"
+                )
+            }
+        }
+    }
+
+    fun runInferenceOnDatasetClipOrImage(dataset: ModalityDataset, sampleIndex: Int = 0) {
+        val project = _uiState.value.activeProject ?: return
+        val cfg = _uiState.value.activeConfig
+        viewModelScope.launch(Dispatchers.IO) {
+            val infModel = _uiState.value.selectedInferenceModel
+            val meta = if (infModel != null && !_uiState.value.isTraining) {
+                ensureNativeModelLoaded(infModel)
+            } else {
+                _uiState.value.inspectedBinaryMetadata
+            }
+            val (samples, _) = ModalityDatasetCodec.resolveSamples(dataset, cfg.classLabels, project.dir)
+            val sample = samples.getOrNull(sampleIndex) ?: samples.firstOrNull() ?: return@launch
+            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+
+            if (dataset.isImage) {
+                val features = ModalityDatasetCodec.extractImageFeaturesFromFile(
+                    file = sample.file,
+                    targetDim = targetDim,
+                    scale = cfg.imageScale,
+                    colorMode = cfg.imageColorMode
+                ) ?: return@launch
+                val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                _uiState.update {
+                    it.copy(
+                        inferenceOutput = out,
+                        activeBackend = out.activeBackend,
+                        pickedImagePreviewPath = sample.file.absolutePath,
+                        pickedImageSummary = "${sample.displayName} (${sample.className})"
+                    )
+                }
+            } else if (dataset.isAudio) {
+                val decoded = ModalityDatasetCodec.decodeAudioFile(getApplication(), sample.file) ?: return@launch
+                val bands = ModalityDatasetCodec.computeAudioBands(decoded.samples, decoded.samples.size, cfg.audioGain)
+                val features = ModalityDatasetCodec.extractAudioFeatures(decoded.samples, decoded.samples.size, targetDim, cfg.audioGain)
+                val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                _uiState.update {
+                    it.copy(
+                        audioEnergyBands = bands,
+                        inferenceOutput = out,
+                        activeBackend = out.activeBackend,
+                        pickedAudioSummary = "${sample.displayName} (${sample.className}) · ${String.format(Locale.US, "%.1fs", decoded.durationSec)}"
+                    )
+                }
             }
         }
     }
@@ -2275,6 +2806,28 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     notificationMessage = "Selected ${target.name} model: $cleaned"
                 )
             }
+        }
+    }
+
+    fun updateChatDisplaySettings(
+        fontSizeSp: Float,
+        bubblePaddingDp: Float,
+        bubbleMarginDp: Float
+    ) {
+        val safeFont = fontSizeSp.coerceIn(10f, 20f)
+        val safePad = bubblePaddingDp.coerceIn(4f, 22f)
+        val safeMargin = bubbleMarginDp.coerceIn(0f, 24f)
+        prefs.edit()
+            .putFloat("chat_font_size_sp", safeFont)
+            .putFloat("chat_bubble_padding_dp", safePad)
+            .putFloat("chat_bubble_margin_dp", safeMargin)
+            .apply()
+        _uiState.update {
+            it.copy(
+                chatFontSizeSp = safeFont,
+                chatBubblePaddingDp = safePad,
+                chatBubbleMarginDp = safeMargin
+            )
         }
     }
 

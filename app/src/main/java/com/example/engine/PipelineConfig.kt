@@ -84,13 +84,36 @@ data class PipelineConfig(
 
     fun availableModes(meta: ModelMetadata?): List<InferenceInputMode> {
         val base = mutableListOf<InferenceInputMode>()
-        if (isGenerativeCapable(meta) || taskType == ModelTaskType.TEXT_GENERATION) {
-            base.add(InferenceInputMode.TEXT_GENERATE)
+        when (taskType) {
+            ModelTaskType.IMAGE_VISION -> {
+                base.add(InferenceInputMode.CAMERA)
+                base.add(InferenceInputMode.CSV_BATCH)
+                base.add(InferenceInputMode.MANUAL)
+                base.add(InferenceInputMode.AUDIO)
+            }
+            ModelTaskType.AUDIO_SPECTRUM -> {
+                base.add(InferenceInputMode.AUDIO)
+                base.add(InferenceInputMode.CSV_BATCH)
+                base.add(InferenceInputMode.MANUAL)
+                base.add(InferenceInputMode.CAMERA)
+            }
+            ModelTaskType.TEXT_GENERATION -> {
+                base.add(InferenceInputMode.TEXT_GENERATE)
+                base.add(InferenceInputMode.CSV_BATCH)
+                base.add(InferenceInputMode.MANUAL)
+                base.add(InferenceInputMode.CAMERA)
+                base.add(InferenceInputMode.AUDIO)
+            }
+            ModelTaskType.TABULAR_CLASSIFICATION -> {
+                if (isGenerativeCapable(meta)) {
+                    base.add(InferenceInputMode.TEXT_GENERATE)
+                }
+                base.add(InferenceInputMode.MANUAL)
+                base.add(InferenceInputMode.CSV_BATCH)
+                base.add(InferenceInputMode.CAMERA)
+                base.add(InferenceInputMode.AUDIO)
+            }
         }
-        base.add(InferenceInputMode.MANUAL)
-        base.add(InferenceInputMode.CSV_BATCH)
-        base.add(InferenceInputMode.CAMERA)
-        base.add(InferenceInputMode.AUDIO)
         return base
     }
 

@@ -61,7 +61,8 @@ fun MarkdownMessageContent(
     markdown: String,
     onCopyCode: (String) -> Unit,
     modifier: Modifier = Modifier,
-    baseTextColor: Color = TextPrimary
+    baseTextColor: Color = TextPrimary,
+    baseFontSizeSp: Float = 12.5f
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     SelectionContainer(modifier = modifier) {
@@ -69,6 +70,7 @@ fun MarkdownMessageContent(
             blocks = blocks,
             onCopyCode = onCopyCode,
             baseTextColor = baseTextColor,
+            baseFontSizeSp = baseFontSizeSp,
             modifier = Modifier.fillMaxWidth()
         )
     }
@@ -79,6 +81,7 @@ private fun MarkdownBlockColumn(
     blocks: List<MarkdownBlock>,
     onCopyCode: (String) -> Unit,
     baseTextColor: Color,
+    baseFontSizeSp: Float,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -89,30 +92,39 @@ private fun MarkdownBlockColumn(
             when (block) {
                 is MarkdownBlock.Heading -> MarkdownHeadingView(
                     block = block,
+                    baseFontSizeSp = baseFontSizeSp,
                     onCopyCode = onCopyCode
                 )
                 is MarkdownBlock.Paragraph -> MarkdownParagraphView(
                     text = block.text,
-                    textColor = baseTextColor
+                    textColor = baseTextColor,
+                    baseFontSizeSp = baseFontSizeSp
                 )
                 is MarkdownBlock.CodeBlock -> MarkdownCodeBlockView(
                     block = block,
+                    baseFontSizeSp = baseFontSizeSp,
                     onCopyCode = onCopyCode
                 )
                 is MarkdownBlock.Blockquote -> MarkdownBlockquoteView(
                     block = block,
+                    baseFontSizeSp = baseFontSizeSp,
                     onCopyCode = onCopyCode
                 )
-                is MarkdownBlock.Table -> MarkdownTableView(block = block)
+                is MarkdownBlock.Table -> MarkdownTableView(
+                    block = block,
+                    baseFontSizeSp = baseFontSizeSp
+                )
                 is MarkdownBlock.BulletList -> MarkdownListView(
                     items = block.items,
                     ordered = false,
-                    textColor = baseTextColor
+                    textColor = baseTextColor,
+                    baseFontSizeSp = baseFontSizeSp
                 )
                 is MarkdownBlock.OrderedList -> MarkdownListView(
                     items = block.items,
                     ordered = true,
-                    textColor = baseTextColor
+                    textColor = baseTextColor,
+                    baseFontSizeSp = baseFontSizeSp
                 )
                 MarkdownBlock.HorizontalRule -> {
                     HorizontalDivider(
@@ -129,15 +141,17 @@ private fun MarkdownBlockColumn(
 @Composable
 private fun MarkdownHeadingView(
     block: MarkdownBlock.Heading,
+    baseFontSizeSp: Float,
     @Suppress("UNUSED_PARAMETER") onCopyCode: (String) -> Unit
 ) {
+    val scale = (baseFontSizeSp / 12.5f).coerceIn(0.75f, 1.75f)
     val (style, color, showDivider) = when (block.level) {
         1 -> Triple(
             TextStyle(
                 fontFamily = SpaceGroteskFontFamily,
                 fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-                lineHeight = 24.sp
+                fontSize = (18f * scale).sp,
+                lineHeight = (24f * scale).sp
             ),
             TextPrimary,
             true
@@ -146,8 +160,8 @@ private fun MarkdownHeadingView(
             TextStyle(
                 fontFamily = SpaceGroteskFontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 16.sp,
-                lineHeight = 22.sp
+                fontSize = (16f * scale).sp,
+                lineHeight = (22f * scale).sp
             ),
             CyanVulkan,
             true
@@ -156,8 +170,8 @@ private fun MarkdownHeadingView(
             TextStyle(
                 fontFamily = SpaceGroteskFontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 14.5.sp,
-                lineHeight = 20.sp
+                fontSize = (14.5f * scale).sp,
+                lineHeight = (20f * scale).sp
             ),
             TextPrimary,
             false
@@ -166,8 +180,8 @@ private fun MarkdownHeadingView(
             TextStyle(
                 fontFamily = InterFontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 13.5.sp,
-                lineHeight = 18.sp
+                fontSize = (13.5f * scale).sp,
+                lineHeight = (18f * scale).sp
             ),
             PurpleTorch,
             false
@@ -176,8 +190,8 @@ private fun MarkdownHeadingView(
             TextStyle(
                 fontFamily = InterFontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp
+                fontSize = (12.5f * scale).sp,
+                lineHeight = (17f * scale).sp
             ),
             TextSecondary,
             false
@@ -186,22 +200,23 @@ private fun MarkdownHeadingView(
             TextStyle(
                 fontFamily = JetBrainsMonoFontFamily,
                 fontWeight = FontWeight.Medium,
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp
+                fontSize = (11.5f * scale).sp,
+                lineHeight = (16f * scale).sp
             ),
             TextMuted,
             false
         )
     }
 
-    val annotated = remember(block.text, color) {
+    val annotated = remember(block.text, color, baseFontSizeSp) {
         parseInlineMarkdown(
             rawText = block.text,
             codeBgColor = ObsidianVoid,
             codeTextColor = CyanVulkan,
             linkColor = CyanVulkan,
             boldColor = color,
-            codeFontFamily = JetBrainsMonoFontFamily
+            codeFontFamily = JetBrainsMonoFontFamily,
+            codeFontSizeSp = (style.fontSize.value - 1.5f).coerceAtLeast(9.5f)
         )
     }
 
@@ -228,24 +243,27 @@ private fun MarkdownHeadingView(
 @Composable
 private fun MarkdownParagraphView(
     text: String,
-    textColor: Color
+    textColor: Color,
+    baseFontSizeSp: Float
 ) {
-    val annotated = remember(text, textColor) {
+    val inlineCodeSp = (baseFontSizeSp - 1.5f).coerceAtLeast(9.5f)
+    val annotated = remember(text, textColor, inlineCodeSp) {
         parseInlineMarkdown(
             rawText = text,
             codeBgColor = ObsidianVoid,
             codeTextColor = CyanVulkan,
             linkColor = CyanVulkan,
             boldColor = TextPrimary,
-            codeFontFamily = JetBrainsMonoFontFamily
+            codeFontFamily = JetBrainsMonoFontFamily,
+            codeFontSizeSp = inlineCodeSp
         )
     }
     Text(
         text = annotated,
         style = MaterialTheme.typography.bodyMedium.copy(
             fontFamily = InterFontFamily,
-            fontSize = 12.5.sp,
-            lineHeight = 18.sp
+            fontSize = baseFontSizeSp.sp,
+            lineHeight = (baseFontSizeSp * 1.44f).sp
         ),
         color = textColor
     )
@@ -254,6 +272,7 @@ private fun MarkdownParagraphView(
 @Composable
 private fun MarkdownCodeBlockView(
     block: MarkdownBlock.CodeBlock,
+    baseFontSizeSp: Float,
     onCopyCode: (String) -> Unit
 ) {
     Column(
@@ -316,12 +335,13 @@ private fun MarkdownCodeBlockView(
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
+            val codeSizeSp = (baseFontSizeSp - 1.5f).coerceAtLeast(9.5f)
             Text(
                 text = block.code,
                 style = TextStyle(
                     fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
+                    fontSize = codeSizeSp.sp,
+                    lineHeight = (codeSizeSp * 1.45f).sp,
                     color = TextPrimary
                 )
             )
@@ -332,6 +352,7 @@ private fun MarkdownCodeBlockView(
 @Composable
 private fun MarkdownBlockquoteView(
     block: MarkdownBlock.Blockquote,
+    baseFontSizeSp: Float,
     onCopyCode: (String) -> Unit
 ) {
     Row(
@@ -354,6 +375,7 @@ private fun MarkdownBlockquoteView(
             blocks = block.children,
             onCopyCode = onCopyCode,
             baseTextColor = TextSecondary,
+            baseFontSizeSp = baseFontSizeSp,
             modifier = Modifier.weight(1f)
         )
     }
@@ -363,22 +385,25 @@ private fun MarkdownBlockquoteView(
 private fun MarkdownListView(
     items: List<MarkdownListItem>,
     ordered: Boolean,
-    textColor: Color
+    textColor: Color,
+    baseFontSizeSp: Float
 ) {
+    val inlineCodeSp = (baseFontSizeSp - 1.5f).coerceAtLeast(9.5f)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items.forEach { item ->
             val indentDp: Dp = (item.indentLevel * 12).dp
-            val annotated = remember(item.text, textColor) {
+            val annotated = remember(item.text, textColor, inlineCodeSp) {
                 parseInlineMarkdown(
                     rawText = item.text,
                     codeBgColor = ObsidianVoid,
                     codeTextColor = CyanVulkan,
                     linkColor = CyanVulkan,
                     boldColor = TextPrimary,
-                    codeFontFamily = JetBrainsMonoFontFamily
+                    codeFontFamily = JetBrainsMonoFontFamily,
+                    codeFontSizeSp = inlineCodeSp
                 )
             }
             Row(
@@ -395,7 +420,7 @@ private fun MarkdownListView(
                             tint = if (item.checked) EmeraldValid else TextMuted,
                             modifier = Modifier
                                 .padding(top = 2.dp, end = 6.dp)
-                                .size(14.dp)
+                                .size((baseFontSizeSp + 1.5f).coerceIn(12f, 20f).dp)
                         )
                     }
                     ordered -> {
@@ -404,8 +429,8 @@ private fun MarkdownListView(
                             style = TextStyle(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 11.5.sp,
-                                lineHeight = 18.sp,
+                                fontSize = (baseFontSizeSp - 1f).coerceAtLeast(9.5f).sp,
+                                lineHeight = (baseFontSizeSp * 1.44f).sp,
                                 color = PurpleTorch
                             ),
                             modifier = Modifier.padding(end = 6.dp)
@@ -416,8 +441,8 @@ private fun MarkdownListView(
                             text = if (item.indentLevel % 2 == 0) "•" else "◦",
                             style = TextStyle(
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
+                                fontSize = (baseFontSizeSp + 0.5f).sp,
+                                lineHeight = (baseFontSizeSp * 1.44f).sp,
                                 color = CyanVulkan
                             ),
                             modifier = Modifier.padding(end = 7.dp)
@@ -428,8 +453,8 @@ private fun MarkdownListView(
                     text = annotated,
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = InterFontFamily,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp
+                        fontSize = baseFontSizeSp.sp,
+                        lineHeight = (baseFontSizeSp * 1.44f).sp
                     ),
                     color = textColor,
                     modifier = Modifier.weight(1f)
@@ -440,18 +465,24 @@ private fun MarkdownListView(
 }
 
 @Composable
-private fun MarkdownTableView(block: MarkdownBlock.Table) {
+private fun MarkdownTableView(
+    block: MarkdownBlock.Table,
+    baseFontSizeSp: Float
+) {
     val colCount = block.headers.size
     if (colCount == 0) return
+    val cellFontSp = (baseFontSizeSp - 1f).coerceAtLeast(9.5f)
+    val cellInlineCodeSp = (cellFontSp - 1f).coerceAtLeast(9f)
+    val scale = (baseFontSizeSp / 12.5f).coerceIn(0.8f, 1.6f)
 
-    val colWidths: List<Dp> = remember(block) {
+    val colWidths: List<Dp> = remember(block, scale) {
         List(colCount) { colIdx ->
             val maxChars = maxOf(
                 block.headers.getOrNull(colIdx)?.length ?: 0,
                 block.rows.maxOfOrNull { row -> row.getOrNull(colIdx)?.length ?: 0 } ?: 0
             )
             // Compute balanced column width so multi-column tables scroll horizontally without squishing
-            (maxChars * 7 + 26).coerceIn(84, 210).dp
+            ((maxChars * 7f + 26f) * scale).toInt().coerceIn(84, 240).dp
         }
     }
 
@@ -479,14 +510,15 @@ private fun MarkdownTableView(block: MarkdownBlock.Table) {
             ) {
                 block.headers.forEachIndexed { colIdx, headerText ->
                     val align = block.alignments.getOrElse(colIdx) { TableCellAlign.LEFT }
-                    val annotatedHeader = remember(headerText) {
+                    val annotatedHeader = remember(headerText, cellInlineCodeSp) {
                         parseInlineMarkdown(
                             rawText = headerText,
                             codeBgColor = ObsidianSurface,
                             codeTextColor = AmberXNNPACK,
                             linkColor = CyanVulkan,
                             boldColor = CyanVulkan,
-                            codeFontFamily = JetBrainsMonoFontFamily
+                            codeFontFamily = JetBrainsMonoFontFamily,
+                            codeFontSizeSp = cellInlineCodeSp
                         )
                     }
                     Box(
@@ -501,8 +533,8 @@ private fun MarkdownTableView(block: MarkdownBlock.Table) {
                             style = TextStyle(
                                 fontFamily = SpaceGroteskFontFamily,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 11.5.sp,
-                                lineHeight = 15.sp,
+                                fontSize = cellFontSp.sp,
+                                lineHeight = (cellFontSp * 1.35f).sp,
                                 color = CyanVulkan
                             ),
                             textAlign = align.toTextAlign()
@@ -531,14 +563,15 @@ private fun MarkdownTableView(block: MarkdownBlock.Table) {
                 ) {
                     rowCells.forEachIndexed { colIdx, cellText ->
                         val align = block.alignments.getOrElse(colIdx) { TableCellAlign.LEFT }
-                        val annotatedCell = remember(cellText) {
+                        val annotatedCell = remember(cellText, cellInlineCodeSp) {
                             parseInlineMarkdown(
                                 rawText = cellText,
                                 codeBgColor = ObsidianElevated,
                                 codeTextColor = CyanVulkan,
                                 linkColor = CyanVulkan,
                                 boldColor = TextPrimary,
-                                codeFontFamily = JetBrainsMonoFontFamily
+                                codeFontFamily = JetBrainsMonoFontFamily,
+                                codeFontSizeSp = cellInlineCodeSp
                             )
                         }
                         Box(
@@ -552,8 +585,8 @@ private fun MarkdownTableView(block: MarkdownBlock.Table) {
                                 text = annotatedCell,
                                 style = TextStyle(
                                     fontFamily = InterFontFamily,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 16.sp,
+                                    fontSize = cellFontSp.sp,
+                                    lineHeight = (cellFontSp * 1.4f).sp,
                                     color = TextPrimary
                                 ),
                                 textAlign = align.toTextAlign()

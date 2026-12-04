@@ -69,6 +69,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -111,7 +113,9 @@ import com.example.ui.theme.PurpleTorch
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 @Composable
 fun AiAssistantOverlay(
@@ -131,6 +135,7 @@ fun AiAssistantOverlay(
     onDeleteCustomProvider: (String) -> Unit,
     onFetchModels: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onUpdateChatSettings: (Float, Float, Float) -> Unit,
     onNotify: (String) -> Unit
 ) {
     AnimatedVisibility(
@@ -167,6 +172,7 @@ fun AiAssistantOverlay(
         ) {
             var promptDraft by remember { mutableStateOf("") }
             var showProviderSetup by remember { mutableStateOf(false) }
+            var showChatSettings by remember { mutableStateOf(false) }
             var editingProvider by remember { mutableStateOf<CustomAiProviderConfig?>(null) }
             var showModelPicker by remember { mutableStateOf(false) }
             var modelSearchQuery by remember { mutableStateOf("") }
@@ -288,7 +294,10 @@ fun AiAssistantOverlay(
                                     if (showProviderSetup) CyanVulkan else ObsidianBorder,
                                     RoundedCornerShape(8.dp)
                                 )
-                                .clickable { showProviderSetup = !showProviderSetup }
+                                .clickable {
+                                    showProviderSetup = !showProviderSetup
+                                    if (showProviderSetup) showChatSettings = false
+                                }
                                 .padding(horizontal = 8.dp, vertical = 5.dp)
                                 .testTag("ai_provider_setup_toggle"),
                             verticalAlignment = Alignment.CenterVertically
@@ -306,7 +315,31 @@ fun AiAssistantOverlay(
                                 color = CyanVulkan,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 140.dp)
+                                modifier = Modifier.widthIn(max = 120.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        IconButton(
+                            onClick = {
+                                showChatSettings = !showChatSettings
+                                if (showChatSettings) showProviderSetup = false
+                            },
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (showChatSettings) PurpleTorch.copy(alpha = 0.18f) else ObsidianVoid)
+                                .border(
+                                    1.dp,
+                                    if (showChatSettings) PurpleTorch else ObsidianBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .testTag("chat_display_settings_toggle")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "Chat Display Settings",
+                                tint = if (showChatSettings) PurpleTorch else TextSecondary,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(4.dp))
@@ -413,14 +446,25 @@ fun AiAssistantOverlay(
                         }
                     }
 
+                    // Compact Chat Display Settings (Font Size, Bubble Padding, Bubble Margins only)
+                    AnimatedVisibility(visible = showChatSettings) {
+                        ChatDisplaySettingsPanel(
+                            fontSizeSp = uiState.chatFontSizeSp,
+                            bubblePaddingDp = uiState.chatBubblePaddingDp,
+                            bubbleMarginDp = uiState.chatBubbleMarginDp,
+                            onUpdate = onUpdateChatSettings,
+                            onClose = { showChatSettings = false }
+                        )
+                    }
+
                     // Messages List with Lazy Pagination
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        contentPadding = PaddingValues(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        contentPadding = PaddingValues(vertical = 10.dp, horizontal = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(uiState.chatBubbleMarginDp.dp)
                     ) {
                         if (uiState.hasMoreChatMessages) {
                             item(key = "load_older_header") {
@@ -476,6 +520,9 @@ fun AiAssistantOverlay(
                         ) { msg ->
                             ChatMessageBubble(
                                 msg = msg,
+                                fontSizeSp = uiState.chatFontSizeSp,
+                                bubblePaddingDp = uiState.chatBubblePaddingDp,
+                                bubbleMarginDp = uiState.chatBubbleMarginDp,
                                 onOpenReferencedFile = onOpenReferencedFile,
                                 onCopyCode = { code ->
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1018,8 +1065,147 @@ private fun EmptyAgentPromptStarters(
 }
 
 @Composable
+private fun ChatDisplaySettingsPanel(
+    fontSizeSp: Float,
+    bubblePaddingDp: Float,
+    bubbleMarginDp: Float,
+    onUpdate: (Float, Float, Float) -> Unit,
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ObsidianElevated)
+            .border(0.5.dp, ObsidianBorder)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Chat Settings",
+                style = MaterialTheme.typography.labelLarge,
+                color = PurpleTorch,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Reset",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(ObsidianVoid)
+                        .border(1.dp, ObsidianBorder, RoundedCornerShape(5.dp))
+                        .clickable { onUpdate(12.5f, 10f, 8f) }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .testTag("reset_chat_settings_button")
+                )
+                Text(
+                    text = "Done",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanVulkan,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable(onClick = onClose)
+                        .padding(horizontal = 4.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        ChatSettingSliderRow(
+            label = "Font Size",
+            valueText = "${String.format(Locale.US, "%.1f", fontSizeSp)} sp",
+            value = fontSizeSp,
+            valueRange = 10f..20f,
+            accent = CyanVulkan,
+            testTag = "chat_font_size_slider",
+            onValueChange = { next ->
+                val snapped = (next * 2f).roundToInt() / 2f
+                onUpdate(snapped, bubblePaddingDp, bubbleMarginDp)
+            }
+        )
+
+        ChatSettingSliderRow(
+            label = "Bubble Padding",
+            valueText = "${bubblePaddingDp.roundToInt()} dp",
+            value = bubblePaddingDp,
+            valueRange = 4f..22f,
+            accent = EmeraldValid,
+            testTag = "chat_bubble_padding_slider",
+            onValueChange = { next ->
+                onUpdate(fontSizeSp, next.roundToInt().toFloat(), bubbleMarginDp)
+            }
+        )
+
+        ChatSettingSliderRow(
+            label = "Bubble Margins",
+            valueText = "${bubbleMarginDp.roundToInt()} dp",
+            value = bubbleMarginDp,
+            valueRange = 0f..24f,
+            accent = PurpleTorch,
+            testTag = "chat_bubble_margin_slider",
+            onValueChange = { next ->
+                onUpdate(fontSizeSp, bubblePaddingDp, next.roundToInt().toFloat())
+            }
+        )
+    }
+}
+
+@Composable
+private fun ChatSettingSliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    accent: androidx.compose.ui.graphics.Color,
+    testTag: String,
+    onValueChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextPrimary,
+            modifier = Modifier.width(96.dp)
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            colors = SliderDefaults.colors(
+                thumbColor = accent,
+                activeTrackColor = accent,
+                inactiveTrackColor = ObsidianVoid
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .height(28.dp)
+                .testTag(testTag)
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.width(48.dp)
+        )
+    }
+}
+
+@Composable
 private fun ChatMessageBubble(
     msg: ChatMessageEntity,
+    fontSizeSp: Float,
+    bubblePaddingDp: Float,
+    bubbleMarginDp: Float,
     onOpenReferencedFile: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     onSaveSnippet: (String?, String) -> Unit
@@ -1030,7 +1216,9 @@ private fun ChatMessageBubble(
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = bubbleMarginDp.dp),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
         Column(
@@ -1056,7 +1244,7 @@ private fun ChatMessageBubble(
                         bottomEnd = if (isUser) 3.dp else 12.dp
                     )
                 )
-                .padding(10.dp),
+                .padding(bubblePaddingDp.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (!isUser && msg.providerLabel.isNotBlank()) {
@@ -1069,24 +1257,30 @@ private fun ChatMessageBubble(
             }
 
             if (isUser) {
-                val userAnnotated = remember(msg.content) {
+                val userInlineCodeSp = (fontSizeSp - 1.5f).coerceAtLeast(9.5f)
+                val userAnnotated = remember(msg.content, userInlineCodeSp) {
                     parseInlineMarkdown(
                         rawText = msg.content,
                         codeBgColor = ObsidianVoid,
                         codeTextColor = CyanVulkan,
                         linkColor = CyanVulkan,
-                        boldColor = TextPrimary
+                        boldColor = TextPrimary,
+                        codeFontSizeSp = userInlineCodeSp
                     )
                 }
                 Text(
                     text = userAnnotated,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = (fontSizeSp * 1.44f).sp
+                    ),
                     color = TextPrimary
                 )
             } else {
                 MarkdownMessageContent(
                     markdown = msg.content,
                     onCopyCode = onCopyCode,
+                    baseFontSizeSp = fontSizeSp,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1216,13 +1410,14 @@ private fun ChatMessageBubble(
                         }
                     }
 
+                    val snippetCodeSp = (fontSizeSp - 2f).coerceAtLeast(9f)
                     Text(
                         text = msg.payloadContent.lines().take(24).joinToString("\n") +
                             if (msg.payloadContent.lines().size > 24) "\n... (${msg.payloadContent.lines().size} lines)" else "",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            lineHeight = 14.sp
+                            fontSize = snippetCodeSp.sp,
+                            lineHeight = (snippetCodeSp * 1.4f).sp
                         ),
                         color = TextPrimary,
                         modifier = Modifier

@@ -20,6 +20,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,22 +42,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -65,10 +72,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -76,6 +85,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
@@ -89,6 +101,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.engine.CharSequenceCodec
+import com.example.engine.ModalityDataset
+import com.example.engine.ModalityDatasetCodec
 import com.example.engine.ModelTaskType
 import com.example.engine.PipelineConfig
 import com.example.ui.ExecuLabUiState
@@ -116,6 +130,12 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.sqrt
 
+private data class PendingInfBatchImport(
+    val isImage: Boolean,
+    val uris: List<Uri> = emptyList(),
+    val treeUri: Uri? = null
+)
+
 @Composable
 fun InferenceScreen(
     uiState: ExecuLabUiState,
@@ -132,7 +152,13 @@ fun InferenceScreen(
     onStopTextGeneration: () -> Unit,
     onUpdateManualInput: (Int, Float) -> Unit,
     onRunManualInference: () -> Unit,
-    onRunBatchInference: (WorkspaceFile) -> Unit,
+    onSelectInferenceBatchDataset: (ModalityDataset) -> Unit,
+    onRunModalityBatchInference: (ModalityDataset) -> Unit,
+    onImportMediaUris: (List<Uri>, String, String, Boolean, String) -> Unit,
+    onImportFolderTree: (Uri, String, String, Boolean, String) -> Unit,
+    onPickInferenceImageUri: (Uri) -> Unit,
+    onPickInferenceAudioUri: (Uri) -> Unit,
+    onRunSampleFromDataset: (ModalityDataset, Int) -> Unit,
     onFeedSensorTensor: (FloatArray) -> Unit,
     onAudioBandsUpdated: (FloatArray) -> Unit,
     onOpenInspector: (InspectorSheetType) -> Unit,
@@ -141,6 +167,9 @@ fun InferenceScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cfg = uiState.activeConfig
+    val filteredDatasets = remember(uiState.modalityDatasets, cfg.taskType) {
+        ModalityDatasetCodec.filterForTask(uiState.modalityDatasets, cfg.taskType)
+    }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -154,53 +183,92 @@ fun InferenceScreen(
     }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var audioError by remember { mutableStateOf<String?>(null) }
-    var lastImageLabel by remember { mutableStateOf<String?>(null) }
+    var visionSourceMode by remember { mutableStateOf("auto") } // "auto" (live cam if permitted), "image"
+    var audioSourceMode by remember { mutableStateOf("file") } // "file" or "mic"
+    var sampleCycleIdx by remember { mutableIntStateOf(0) }
+    var pendingBatchImport by remember { mutableStateOf<PendingInfBatchImport?>(null) }
+    var batchFolderExpectsImage by remember { mutableStateOf(true) }
 
     val latestFeedSensor by rememberUpdatedState(onFeedSensorTensor)
     val latestAudioCallback by rememberUpdatedState(onAudioBandsUpdated)
-    val latestImageScale by rememberUpdatedState(cfg.imageScale)
-    val latestImageColorMode by rememberUpdatedState(cfg.imageColorMode)
     val latestAudioGain by rememberUpdatedState(cfg.audioGain)
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
-        if (!granted) cameraError = "Camera permission denied."
+        if (granted) {
+            cameraError = null
+            visionSourceMode = "camera"
+        } else {
+            cameraError = "Camera permission denied."
+        }
     }
 
     val audioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasAudioPermission = granted
-        if (!granted) audioError = "Microphone permission denied."
+        if (granted) {
+            audioError = null
+            audioSourceMode = "mic"
+        } else {
+            audioError = "Microphone permission denied."
+        }
     }
 
-    // Zero-permission Photo Picker for image tensor extraction (Google Play Policy compliant)
+    // Zero-permission Photo Picker for single-image inference (Google Play Policy compliant)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            try {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                val bmp = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, opts)
-                }
-                if (bmp != null) {
-                    val features = extractBitmapFeatures(bmp, latestImageScale, latestImageColorMode)
-                    bmp.recycle()
-                    lastImageLabel = "Sampled Image (${latestImageColorMode}) -> [${features.joinToString(", ") { String.format(Locale.US, "%.2f", it) }}]"
-                    latestFeedSensor(features)
-                }
-            } catch (e: Exception) {
-                cameraError = "Image decode error: ${e.localizedMessage}"
-            }
+            cameraError = null
+            visionSourceMode = "image"
+            onPickInferenceImageUri(uri)
         }
     }
 
-    // Real AudioRecord PCM capture & config-driven spectral/energy feature extraction
-    LaunchedEffect(uiState.inputMode, hasAudioPermission, cfg.audioSampleRateHz, cfg.audioFrameSize) {
-        if (uiState.inputMode != InferenceInputMode.AUDIO || !hasAudioPermission) return@LaunchedEffect
+    // Zero-permission Audio file picker for single-clip inference
+    val audioFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            audioError = null
+            audioSourceMode = "file"
+            onPickInferenceAudioUri(uri)
+        }
+    }
+
+    // Multi-file & folder dataset importers for batch profiler
+    val batchMultiPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 40)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            pendingBatchImport = PendingInfBatchImport(isImage = true, uris = uris)
+        }
+    }
+
+    val batchMultiAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            pendingBatchImport = PendingInfBatchImport(isImage = false, uris = uris)
+        }
+    }
+
+    val batchFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            pendingBatchImport = PendingInfBatchImport(isImage = batchFolderExpectsImage, treeUri = treeUri)
+        }
+    }
+
+    // Real AudioRecord PCM capture when user activates Live Mic source
+    LaunchedEffect(uiState.inputMode, audioSourceMode, hasAudioPermission, cfg.audioSampleRateHz, cfg.audioFrameSize) {
+        if (uiState.inputMode != InferenceInputMode.AUDIO || audioSourceMode != "mic" || !hasAudioPermission) {
+            return@LaunchedEffect
+        }
         audioError = null
         withContext(Dispatchers.IO) {
             val requestedRate = cfg.audioSampleRateHz
@@ -250,7 +318,7 @@ fun InferenceScreen(
                         val now = System.currentTimeMillis()
                         if (now - lastEmit >= 220L) {
                             lastEmit = now
-                            val bands = computeAudioBands(buffer, read, latestAudioGain)
+                            val bands = ModalityDatasetCodec.computeAudioBands(buffer, read, latestAudioGain)
                             withContext(Dispatchers.Main) {
                                 latestAudioCallback(bands)
                             }
@@ -464,7 +532,7 @@ fun InferenceScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = mode.label,
+                        text = mode.displayLabelFor(cfg.taskType),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                         ),
@@ -869,13 +937,19 @@ fun InferenceScreen(
                     }
 
                     InferenceInputMode.CSV_BATCH -> {
+                        val batchHeaderTitle = when (cfg.taskType) {
+                            ModelTaskType.IMAGE_VISION -> "IMAGE DATASET PROFILER"
+                            ModelTaskType.AUDIO_SPECTRUM -> "AUDIO DATASET PROFILER"
+                            ModelTaskType.TEXT_GENERATION -> "CORPUS BATCH PROFILER"
+                            ModelTaskType.TABULAR_CLASSIFICATION -> "DATASET BATCH PROFILER"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "DATASET BATCH PROFILER",
+                                text = batchHeaderTitle,
                                 style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                                 color = TextPrimary
                             )
@@ -903,30 +977,155 @@ fun InferenceScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        val valDataset = uiState.selectedValDataset ?: uiState.selectedDataset
-                        if (valDataset != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        val batchDataset = uiState.selectedInferenceBatchDataset
+                            ?: uiState.selectedValModalityDataset
+                            ?: uiState.selectedTrainModalityDataset
+                        var showBatchDsMenu by remember { mutableStateOf(false) }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            InfDropdownPill(
+                                label = "Set",
+                                value = batchDataset?.let { "${it.displayName} (${it.kind.badge})" } ?: when (cfg.taskType) {
+                                    ModelTaskType.IMAGE_VISION -> "Pick Image Set"
+                                    ModelTaskType.AUDIO_SPECTRUM -> "Pick Audio Set"
+                                    else -> "Select"
+                                },
+                                accent = EmeraldValid,
+                                enabled = !uiState.isBatchEvaluating,
+                                expanded = showBatchDsMenu,
+                                onExpandChange = { showBatchDsMenu = it }
                             ) {
-                                Text(text = "Dataset: ${valDataset.name}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                                Button(
-                                    onClick = { onRunBatchInference(valDataset) },
-                                    enabled = !uiState.isBatchEvaluating,
-                                    colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.testTag("run_batch_button").height(36.dp)
-                                ) {
-                                    Text("Run Batch", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                                if (cfg.taskType == ModelTaskType.IMAGE_VISION) {
+                                    DropdownMenuItem(
+                                        text = { Text("+ Pick Images", color = CyanVulkan, fontWeight = FontWeight.Bold) },
+                                        onClick = {
+                                            showBatchDsMenu = false
+                                            batchMultiPhotoLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("+ Import Image Folder", color = EmeraldValid, fontWeight = FontWeight.Bold) },
+                                        onClick = {
+                                            showBatchDsMenu = false
+                                            batchFolderExpectsImage = true
+                                            batchFolderLauncher.launch(null)
+                                        }
+                                    )
+                                    if (filteredDatasets.isNotEmpty()) HorizontalDivider(color = ObsidianBorder)
+                                } else if (cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                                    DropdownMenuItem(
+                                        text = { Text("+ Pick Audio Clips", color = AmberXNNPACK, fontWeight = FontWeight.Bold) },
+                                        onClick = {
+                                            showBatchDsMenu = false
+                                            batchMultiAudioLauncher.launch(arrayOf("audio/*"))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("+ Import Audio Folder", color = EmeraldValid, fontWeight = FontWeight.Bold) },
+                                        onClick = {
+                                            showBatchDsMenu = false
+                                            batchFolderExpectsImage = false
+                                            batchFolderLauncher.launch(null)
+                                        }
+                                    )
+                                    if (filteredDatasets.isNotEmpty()) HorizontalDivider(color = ObsidianBorder)
+                                }
+
+                                if (filteredDatasets.isEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("No datasets in /datasets", color = TextMuted) },
+                                        onClick = { showBatchDsMenu = false }
+                                    )
+                                } else {
+                                    filteredDatasets.forEach { ds ->
+                                        val isSel = ds.id == batchDataset?.id
+                                        val isNative = ds.kind.taskType == cfg.taskType
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Text(
+                                                        text = "${ds.displayName} [${ds.kind.badge}]",
+                                                        color = if (isSel) EmeraldValid else if (isNative) TextPrimary else TextMuted,
+                                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                    Text(
+                                                        text = ds.summary,
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                        color = TextMuted
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                showBatchDsMenu = false
+                                                onSelectInferenceBatchDataset(ds)
+                                            }
+                                        )
+                                    }
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(10.dp))
+                            if (cfg.taskType == ModelTaskType.IMAGE_VISION || cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                                val isImg = cfg.taskType == ModelTaskType.IMAGE_VISION
+                                InfInlineActionPill(
+                                    text = if (isImg) "+ Imgs" else "+ Audio",
+                                    icon = if (isImg) Icons.Default.AddPhotoAlternate else Icons.Default.AudioFile,
+                                    accent = if (isImg) CyanVulkan else AmberXNNPACK,
+                                    enabled = !uiState.isBatchEvaluating,
+                                    testTag = "inf_import_batch_media_button",
+                                    onClick = {
+                                        if (isImg) {
+                                            batchMultiPhotoLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        } else {
+                                            batchMultiAudioLauncher.launch(arrayOf("audio/*"))
+                                        }
+                                    }
+                                )
+                                InfInlineActionPill(
+                                    text = "+ Folder",
+                                    icon = Icons.Default.CreateNewFolder,
+                                    accent = EmeraldValid,
+                                    enabled = !uiState.isBatchEvaluating,
+                                    testTag = "inf_import_batch_folder_button",
+                                    onClick = {
+                                        batchFolderExpectsImage = isImg
+                                        batchFolderLauncher.launch(null)
+                                    }
+                                )
+                            }
 
+                            Button(
+                                onClick = { batchDataset?.let { onRunModalityBatchInference(it) } },
+                                enabled = batchDataset != null && !uiState.isBatchEvaluating,
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .testTag("run_batch_button")
+                                    .height(36.dp)
+                            ) {
+                                Text(
+                                    text = if (uiState.isBatchEvaluating) "Running..." else "Run Batch",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        if (batchDataset != null) {
                             if (uiState.batchResults.isEmpty()) {
                                 Text(
-                                    text = "Tap 'Run Batch' to profile samples in ${valDataset.name} through the native runtime.",
+                                    text = "Tap 'Run Batch' to evaluate ${batchDataset.displayName} (${batchDataset.summary}) through the native runtime.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextMuted
                                 )
@@ -934,8 +1133,14 @@ fun InferenceScreen(
                                 val avgLat = uiState.batchResults.map { it.latencyMs }.average().toFloat()
                                 val isGenCapable = cfg.isGenerativeCapable(uiState.inspectedBinaryMetadata)
                                 val passingCount = uiState.batchResults.count { it.confidence >= cfg.confidenceThreshold }
+                                val matchCount = uiState.batchResults.count { r -> r.targetClass != null && r.targetClass == r.predictedClass }
+                                val labeledCount = uiState.batchResults.count { it.targetClass != null }
+                                val accLabel = if (labeledCount > 0) {
+                                    " • Acc ${(matchCount * 100f / labeledCount).toInt()}% ($matchCount/$labeledCount)"
+                                } else ""
+
                                 Text(
-                                    text = "${uiState.batchResults.size} evaluated ($passingCount ≥ ${(cfg.confidenceThreshold * 100).toInt()}%) • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms",
+                                    text = "${uiState.batchResults.size} evaluated ($passingCount ≥ ${(cfg.confidenceThreshold * 100).toInt()}%)$accLabel • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EmeraldValid
                                 )
@@ -946,37 +1151,49 @@ fun InferenceScreen(
                                         .height(150.dp)
                                         .verticalScroll(rememberScrollState())
                                 ) {
-                                    uiState.batchResults.take(25).forEach { row ->
-                                        val featSummary = if (row.features.size > 4) {
-                                            "[${row.features.take(4).joinToString(", ") { String.format(Locale.US, "%.1f", it) }}, …(${row.features.size}d)]"
-                                        } else {
-                                            "[${row.features.joinToString(", ") { String.format(Locale.US, "%.1f", it) }}]"
-                                        }
+                                    uiState.batchResults.take(40).forEach { row ->
                                         val classText = resolvePredictionLabel(row.predictedClass, cfg, isGenCapable)
                                         val aboveThreshold = row.confidence >= cfg.confidenceThreshold
                                         val predLabel = "$classText (${(row.confidence * 100).toInt()}%)"
+                                        val leftLabel = if (row.targetLabel != null) {
+                                            "${row.sampleName} [${row.targetLabel}]"
+                                        } else {
+                                            val featSummary = "[${row.features.take(3).joinToString(",") { String.format(Locale.US, "%.1f", it) }}]"
+                                            "${row.sampleName}: $featSummary"
+                                        }
+                                        val isMediaBatch = batchDataset.isImage || batchDataset.isAudio
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(vertical = 2.dp)
                                                 .background(ObsidianVoid)
+                                                .clickable(enabled = isMediaBatch) {
+                                                    onRunSampleFromDataset(batchDataset, row.index - 1)
+                                                }
                                                 .padding(6.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = "#${row.index}: $featSummary",
+                                                text = leftLabel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = TextPrimary
+                                                color = TextPrimary,
+                                                maxLines = 1,
+                                                modifier = Modifier.weight(1f)
                                             )
+                                            Spacer(modifier = Modifier.width(6.dp))
                                             Text(
                                                 text = predLabel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (aboveThreshold) EmeraldValid else AmberXNNPACK
+                                                color = if (aboveThreshold) EmeraldValid else AmberXNNPACK,
+                                                maxLines = 1
                                             )
+                                            Spacer(modifier = Modifier.width(6.dp))
                                             Text(
-                                                text = "${String.format(Locale.US, "%.2f", row.latencyMs)} ms",
+                                                text = "${String.format(Locale.US, "%.1f", row.latencyMs)}ms",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = CyanVulkan
+                                                color = CyanVulkan,
+                                                maxLines = 1
                                             )
                                         }
                                     }
@@ -984,7 +1201,11 @@ fun InferenceScreen(
                             }
                         } else {
                             Text(
-                                text = "No dataset found in /datasets.",
+                                text = when (cfg.taskType) {
+                                    ModelTaskType.IMAGE_VISION -> "No image dataset yet. Tap '+ Imgs' or '+ Folder' above to load images for batch inference."
+                                    ModelTaskType.AUDIO_SPECTRUM -> "No audio dataset yet. Tap '+ Audio' or '+ Folder' above to load audio clips for batch inference."
+                                    else -> "No dataset found in /datasets."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextMuted
                             )
@@ -992,33 +1213,80 @@ fun InferenceScreen(
                     }
 
                     InferenceInputMode.CAMERA -> {
+                        val imageDatasets = remember(uiState.modalityDatasets) {
+                            uiState.modalityDatasets.filter { it.isImage }
+                        }
+                        var showImageSetMenu by remember { mutableStateOf(false) }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "VISION / CAMERA TENSOR INPUT",
+                                text = "VISION / IMAGE INPUT",
                                 style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                                 color = TextPrimary
                             )
-                            Button(
-                                onClick = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = ObsidianElevated, contentColor = CyanVulkan),
-                                border = BorderStroke(1.dp, ObsidianBorder),
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .testTag("pick_photo_button")
-                                    .height(34.dp)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.Image, contentDescription = "Pick Photo", modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Photo Picker", style = MaterialTheme.typography.labelSmall)
+                                InfInlineActionPill(
+                                    text = "Photo",
+                                    icon = Icons.Default.Image,
+                                    accent = CyanVulkan,
+                                    enabled = true,
+                                    testTag = "pick_photo_button",
+                                    onClick = {
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
+                                )
+                                if (imageDatasets.isNotEmpty()) {
+                                    InfDropdownPill(
+                                        label = "Sample",
+                                        value = "Dataset",
+                                        accent = EmeraldValid,
+                                        enabled = true,
+                                        expanded = showImageSetMenu,
+                                        onExpandChange = { showImageSetMenu = it }
+                                    ) {
+                                        imageDatasets.forEach { ds ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(ds.displayName, color = EmeraldValid, fontWeight = FontWeight.Bold)
+                                                        Text("Cycle next image (${ds.summary})", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = TextMuted)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showImageSetMenu = false
+                                                    visionSourceMode = "image"
+                                                    val idx = if (ds.sampleCount > 0) sampleCycleIdx % ds.sampleCount else 0
+                                                    sampleCycleIdx++
+                                                    onRunSampleFromDataset(ds, idx)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                InfInlineActionPill(
+                                    text = if (visionSourceMode == "camera" && hasCameraPermission) "Cam On" else "Camera",
+                                    icon = Icons.Default.CameraAlt,
+                                    accent = if (visionSourceMode == "camera" && hasCameraPermission) EmeraldValid else AmberXNNPACK,
+                                    enabled = true,
+                                    testTag = "toggle_live_camera_button",
+                                    onClick = {
+                                        if (!hasCameraPermission) {
+                                            cameraLauncher.launch(Manifest.permission.CAMERA)
+                                        } else {
+                                            visionSourceMode = if (visionSourceMode == "camera" && uiState.pickedImagePreviewPath != null) "image" else "camera"
+                                        }
+                                    }
+                                )
                             }
                         }
 
@@ -1083,11 +1351,6 @@ fun InferenceScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        lastImageLabel?.let { label ->
-                            Text(text = label, style = MaterialTheme.typography.labelSmall, color = EmeraldValid)
-                            Spacer(modifier = Modifier.height(6.dp))
-                        }
-
                         cameraError?.let { err ->
                             Row(
                                 modifier = Modifier
@@ -1104,23 +1367,70 @@ fun InferenceScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                         }
 
-                        if (!hasCameraPermission) {
+                        val previewPath = uiState.pickedImagePreviewPath
+                        val showPickedPreview = (visionSourceMode == "image" || !hasCameraPermission) && previewPath != null
+                        if (showPickedPreview && previewPath != null) {
+                            val previewBitmap = remember(previewPath, uiState.pickedImageSummary) {
+                                BitmapFactory.decodeFile(previewPath)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianVoid)
+                                    .border(1.dp, EmeraldValid.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (previewBitmap != null) {
+                                    Image(
+                                        bitmap = previewBitmap.asImageBitmap(),
+                                        contentDescription = uiState.pickedImageSummary ?: "Selected image preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(84.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.dp, ObsidianBorder, RoundedCornerShape(6.dp))
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "ACTIVE IMAGE TENSOR",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = EmeraldValid
+                                    )
+                                    Text(
+                                        text = uiState.pickedImageSummary ?: "Decoded image tensor",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = "Tap 'Photo' for another image or 'Camera' for live CameraX.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                        } else if (!hasCameraPermission) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianVoid)
                                     .padding(12.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "Grant Camera permission for live CameraX frame analysis, or use Photo Picker above.",
+                                    text = "Pick an image above, run from an image dataset, or enable CameraX for live frame inference.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
-                                Spacer(modifier = Modifier.height(10.dp))
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Button(
                                     onClick = { cameraLauncher.launch(Manifest.permission.CAMERA) },
                                     colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
-                                    modifier = Modifier.height(48.dp)
+                                    modifier = Modifier.height(42.dp)
                                 ) {
                                     Icon(imageVector = Icons.Default.CameraAlt, contentDescription = "Camera")
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -1140,11 +1450,78 @@ fun InferenceScreen(
                     }
 
                     InferenceInputMode.AUDIO -> {
-                        Text(
-                            text = "AUDIO / SIGNAL PCM ENERGY SPECTRUM",
-                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
-                            color = TextPrimary
-                        )
+                        val audioDatasets = remember(uiState.modalityDatasets) {
+                            uiState.modalityDatasets.filter { it.isAudio }
+                        }
+                        var showAudioSetMenu by remember { mutableStateOf(false) }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "AUDIO / SIGNAL SPECTRUM",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                                color = TextPrimary
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                InfInlineActionPill(
+                                    text = "Audio File",
+                                    icon = Icons.Default.AudioFile,
+                                    accent = AmberXNNPACK,
+                                    enabled = true,
+                                    testTag = "pick_audio_file_button",
+                                    onClick = { audioFilePickerLauncher.launch(arrayOf("audio/*")) }
+                                )
+                                if (audioDatasets.isNotEmpty()) {
+                                    InfDropdownPill(
+                                        label = "Clip",
+                                        value = "Dataset",
+                                        accent = EmeraldValid,
+                                        enabled = true,
+                                        expanded = showAudioSetMenu,
+                                        onExpandChange = { showAudioSetMenu = it }
+                                    ) {
+                                        audioDatasets.forEach { ds ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(ds.displayName, color = EmeraldValid, fontWeight = FontWeight.Bold)
+                                                        Text("Cycle next clip (${ds.summary})", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = TextMuted)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showAudioSetMenu = false
+                                                    audioSourceMode = "file"
+                                                    val idx = if (ds.sampleCount > 0) sampleCycleIdx % ds.sampleCount else 0
+                                                    sampleCycleIdx++
+                                                    onRunSampleFromDataset(ds, idx)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                InfInlineActionPill(
+                                    text = if (audioSourceMode == "mic" && hasAudioPermission) "Mic Live" else "Live Mic",
+                                    icon = Icons.Default.Mic,
+                                    accent = if (audioSourceMode == "mic" && hasAudioPermission) EmeraldValid else CyanVulkan,
+                                    enabled = true,
+                                    testTag = "toggle_live_mic_button",
+                                    onClick = {
+                                        if (!hasAudioPermission) {
+                                            audioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        } else {
+                                            audioSourceMode = if (audioSourceMode == "mic") "file" else "mic"
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(8.dp))
 
                         // Config-Driven Audio Controls
@@ -1222,54 +1599,39 @@ fun InferenceScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                         }
 
-                        if (!hasAudioPermission) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = "Microphone permission required to capture ${cfg.audioSampleRateHz / 1000}kHz PCM frames via AudioRecord.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Button(
-                                    onClick = { audioLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AmberXNNPACK, contentColor = ObsidianVoid),
-                                    modifier = Modifier.height(48.dp)
-                                ) {
-                                    Icon(imageVector = Icons.Default.GraphicEq, contentDescription = "Mic")
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Enable Microphone")
-                                }
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(104.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(ObsidianVoid)
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.Bottom
-                            ) {
-                                listOf("RMS Energy", "Low Delta", "High ZCR", "Crest").forEachIndexed { idx, name ->
-                                    val factor = (uiState.audioEnergyBands.getOrNull(idx) ?: 0.1f).coerceIn(0.08f, 1f)
-                                    val animatedH by animateFloatAsState(targetValue = 60f * factor, label = "audio_bar")
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Box(
-                                            modifier = Modifier
-                                                .width(28.dp)
-                                                .height(animatedH.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(AmberXNNPACK)
-                                        )
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(text = name, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                                    }
+                        if (audioSourceMode != "mic") {
+                            Text(
+                                text = uiState.pickedAudioSummary?.let { "Clip: $it" }
+                                    ?: "Tap 'Audio File', pick a 'Clip' from your audio dataset, or tap 'Live Mic' for real-time PCM capture.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (uiState.pickedAudioSummary != null) EmeraldValid else TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(104.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianVoid)
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            listOf("RMS Energy", "Low Delta", "High ZCR", "Crest").forEachIndexed { idx, name ->
+                                val factor = (uiState.audioEnergyBands.getOrNull(idx) ?: 0.1f).coerceIn(0.08f, 1f)
+                                val animatedH by animateFloatAsState(targetValue = 60f * factor, label = "audio_bar")
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(28.dp)
+                                            .height(animatedH.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(AmberXNNPACK)
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(text = name, style = MaterialTheme.typography.labelSmall, color = TextMuted)
                                 }
                             }
                         }
@@ -1474,6 +1836,157 @@ fun InferenceScreen(
         }
 
         Spacer(modifier = Modifier.height(78.dp))
+    }
+
+    pendingBatchImport?.let { importReq ->
+        val existingMatching = remember(uiState.modalityDatasets, importReq.isImage) {
+            uiState.modalityDatasets.filter { if (importReq.isImage) it.isImage else it.isAudio }
+        }
+        val defaultDsName = remember(importReq) {
+            val cur = uiState.selectedInferenceBatchDataset
+            if (cur != null && ((importReq.isImage && cur.isImage) || (!importReq.isImage && cur.isAudio)) && cur.rootFile.isDirectory) {
+                cur.displayName
+            } else {
+                if (importReq.isImage) "image_eval" else "audio_eval"
+            }
+        }
+        var datasetName by remember(importReq) { mutableStateOf(defaultDsName) }
+        var classLabel by remember(importReq) { mutableStateOf(cfg.classLabels.firstOrNull()?.takeIf { it.isNotBlank() } ?: "class_0") }
+
+        AlertDialog(
+            onDismissRequest = { pendingBatchImport = null },
+            containerColor = ObsidianSurface,
+            title = {
+                Text(
+                    text = when {
+                        importReq.treeUri != null && importReq.isImage -> "Import Image Eval Folder"
+                        importReq.treeUri != null -> "Import Audio Eval Folder"
+                        importReq.isImage -> "Import ${importReq.uris.size} Images for Eval"
+                        else -> "Import ${importReq.uris.size} Audio Clips for Eval"
+                    },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = datasetName,
+                        onValueChange = { datasetName = it },
+                        label = { Text("Dataset Name", style = MaterialTheme.typography.labelSmall) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = CyanVulkan,
+                            unfocusedBorderColor = ObsidianBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = classLabel,
+                        onValueChange = { classLabel = it },
+                        label = {
+                            Text(
+                                text = if (importReq.treeUri != null) "Fallback Class Label" else "Class Label",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = EmeraldValid,
+                            unfocusedBorderColor = ObsidianBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (existingMatching.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            existingMatching.filter { it.rootFile.isDirectory }.forEach { ds ->
+                                val isSel = datasetName == ds.displayName
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSel) CyanVulkan.copy(alpha = 0.2f) else ObsidianElevated)
+                                        .border(1.dp, if (isSel) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
+                                        .clickable { datasetName = ds.displayName }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(ds.displayName, style = MaterialTheme.typography.labelSmall, color = if (isSel) CyanVulkan else TextSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val isImg = importReq.isImage
+                        val tree = importReq.treeUri
+                        val uris = importReq.uris
+                        val finalDs = datasetName.ifBlank { if (isImg) "image_eval" else "audio_eval" }
+                        val finalCls = classLabel.ifBlank { "class_0" }
+                        pendingBatchImport = null
+                        if (tree != null) {
+                            onImportFolderTree(tree, finalDs, finalCls, isImg, "batch")
+                        } else {
+                            onImportMediaUris(uris, finalDs, finalCls, isImg, "batch")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid)
+                ) {
+                    Text("Import", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingBatchImport = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InfInlineActionPill(
+    text: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    enabled: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .testTag(testTag)
+            .defaultMinSize(minHeight = 36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = text,
+            tint = if (enabled) accent else TextMuted,
+            modifier = Modifier.size(14.dp)
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = if (enabled) accent else TextMuted,
+            maxLines = 1
+        )
     }
 }
 
@@ -1709,110 +2222,4 @@ private fun CameraXAnalyzerPreview(
                 .padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
-}
-
-private fun extractBitmapFeatures(
-    bitmap: Bitmap,
-    scale: Float = 1.0f,
-    colorMode: String = "luma_quads"
-): FloatArray {
-    var rSum = 0.0
-    var gSum = 0.0
-    var bSum = 0.0
-    var lumaSqSum = 0.0
-    var q0 = 0.0
-    var q1 = 0.0
-    var q2 = 0.0
-    var q3 = 0.0
-    var c0 = 0
-    var c1 = 0
-    var c2 = 0
-    var c3 = 0
-    var count = 0
-
-    val w = bitmap.width
-    val h = bitmap.height
-    val stepX = maxOf(1, w / 32)
-    val stepY = maxOf(1, h / 32)
-    for (y in 0 until h step stepY) {
-        for (x in 0 until w step stepX) {
-            val px = bitmap.getPixel(x, y)
-            val r = ((px shr 16) and 0xFF) / 255.0
-            val g = ((px shr 8) and 0xFF) / 255.0
-            val b = (px and 0xFF) / 255.0
-            val luma = 0.299 * r + 0.587 * g + 0.114 * b
-            rSum += r
-            gSum += g
-            bSum += b
-            lumaSqSum += luma * luma
-            when {
-                y < h / 2 && x < w / 2 -> { q0 += luma; c0++ }
-                y < h / 2 && x >= w / 2 -> { q1 += luma; c1++ }
-                y >= h / 2 && x < w / 2 -> { q2 += luma; c2++ }
-                else -> { q3 += luma; c3++ }
-            }
-            count++
-        }
-    }
-    val n = maxOf(1, count)
-    return when (colorMode) {
-        "rgb_luma" -> floatArrayOf(
-            ((rSum / n) * scale).toFloat(),
-            ((gSum / n) * scale).toFloat(),
-            ((bSum / n) * scale).toFloat(),
-            (sqrt(lumaSqSum / n) * scale).toFloat()
-        )
-        "patch_grid" -> floatArrayOf(
-            ((q0 / maxOf(1, c0)) * scale).toFloat(),
-            ((q1 / maxOf(1, c1)) * scale).toFloat(),
-            ((q2 / maxOf(1, c2)) * scale).toFloat(),
-            ((q3 / maxOf(1, c3)) * scale).toFloat(),
-            ((rSum / n) * scale).toFloat(),
-            ((bSum / n) * scale).toFloat()
-        )
-        else -> floatArrayOf(
-            ((q0 / maxOf(1, c0)) * scale).toFloat(),
-            ((q1 / maxOf(1, c1)) * scale).toFloat(),
-            ((q2 / maxOf(1, c2)) * scale).toFloat(),
-            ((q3 / maxOf(1, c3)) * scale).toFloat()
-        )
-    }
-}
-
-private fun computeAudioBands(samples: ShortArray, count: Int, gain: Float = 1.0f): FloatArray {
-    if (count <= 1) return floatArrayOf(0.08f, 0.08f, 0.08f, 0.08f)
-
-    var sqSum = 0.0
-    var lowDiffSum = 0.0
-    var zeroCrossings = 0
-    var peak = 0
-
-    var prev = samples[0].toInt()
-    for (i in 0 until count) {
-        val s = samples[i].toInt()
-        val absS = abs(s)
-        if (absS > peak) peak = absS
-        val norm = s / 32768.0
-        sqSum += norm * norm
-        if (i > 0) {
-            lowDiffSum += abs(s - prev) / 32768.0
-            if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) {
-                zeroCrossings++
-            }
-        }
-        prev = s
-    }
-
-    val rms = sqrt(sqSum / count).toFloat()
-    val avgDelta = (lowDiffSum / count).toFloat()
-    val zcr = (zeroCrossings.toFloat() / count).coerceIn(0f, 1f)
-    val peakNorm = (peak / 32768f).coerceIn(0f, 1f)
-    val g = gain.coerceIn(0.2f, 10.0f)
-
-    return floatArrayOf(
-        (rms * 4.5f * g).coerceIn(0.05f, 1.0f),
-        (avgDelta * 5.0f * g).coerceIn(0.05f, 1.0f),
-        (zcr * 2.5f * g).coerceIn(0.05f, 1.0f),
-        (peakNorm * g).coerceIn(0.05f, 1.0f)
-    )
 }

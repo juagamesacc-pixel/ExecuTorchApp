@@ -398,7 +398,8 @@ fun parseInlineMarkdown(
     codeTextColor: Color,
     linkColor: Color,
     boldColor: Color? = null,
-    codeFontFamily: FontFamily = FontFamily.Monospace
+    codeFontFamily: FontFamily = FontFamily.Monospace,
+    codeFontSizeSp: Float = 11f
 ): AnnotatedString {
     val text = rawText
         .replace("<br/>", "\n", ignoreCase = true)
@@ -414,7 +415,8 @@ fun parseInlineMarkdown(
             codeTextColor = codeTextColor,
             linkColor = linkColor,
             boldColor = boldColor,
-            codeFontFamily = codeFontFamily
+            codeFontFamily = codeFontFamily,
+            codeFontSizeSp = codeFontSizeSp
         )
     }
 }
@@ -427,7 +429,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
     codeTextColor: Color,
     linkColor: Color,
     boldColor: Color?,
-    codeFontFamily: FontFamily
+    codeFontFamily: FontFamily,
+    codeFontSizeSp: Float
 ) {
     var i = start
     while (i < end) {
@@ -451,7 +454,7 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                 pushStyle(
                     SpanStyle(
                         fontFamily = codeFontFamily,
-                        fontSize = 11.sp,
+                        fontSize = codeFontSizeSp.sp,
                         color = codeTextColor,
                         background = codeBgColor
                     )
@@ -493,7 +496,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                             codeTextColor = codeTextColor,
                             linkColor = linkColor,
                             boldColor = boldColor,
-                            codeFontFamily = codeFontFamily
+                            codeFontFamily = codeFontFamily,
+                            codeFontSizeSp = codeFontSizeSp
                         )
                         pop()
                         i = closeParen + 1
@@ -516,7 +520,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                     codeTextColor = codeTextColor,
                     linkColor = linkColor,
                     boldColor = boldColor,
-                    codeFontFamily = codeFontFamily
+                    codeFontFamily = codeFontFamily,
+                    codeFontSizeSp = codeFontSizeSp
                 )
                 pop()
                 i = closeIdx + 2
@@ -544,7 +549,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                     codeTextColor = codeTextColor,
                     linkColor = linkColor,
                     boldColor = boldColor,
-                    codeFontFamily = codeFontFamily
+                    codeFontFamily = codeFontFamily,
+                    codeFontSizeSp = codeFontSizeSp
                 )
                 pop()
                 i = closeIdx + 3
@@ -571,7 +577,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                     codeTextColor = codeTextColor,
                     linkColor = linkColor,
                     boldColor = boldColor,
-                    codeFontFamily = codeFontFamily
+                    codeFontFamily = codeFontFamily,
+                    codeFontSizeSp = codeFontSizeSp
                 )
                 pop()
                 i = closeIdx + 2
@@ -596,7 +603,8 @@ private fun AnnotatedString.Builder.appendInlineSpan(
                         codeTextColor = codeTextColor,
                         linkColor = linkColor,
                         boldColor = boldColor,
-                        codeFontFamily = codeFontFamily
+                        codeFontFamily = codeFontFamily,
+                        codeFontSizeSp = codeFontSizeSp
                     )
                     pop()
                     i = closeIdx + 1

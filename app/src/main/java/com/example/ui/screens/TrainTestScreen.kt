@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -27,24 +31,30 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Assessment
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.BookmarkBorder
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,6 +81,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.engine.ModalityDataset
+import com.example.engine.ModalityDatasetCodec
 import com.example.engine.ModelTaskType
 import com.example.engine.PipelineConfig
 import com.example.ui.EpochMetric
@@ -95,12 +107,21 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private data class PendingMediaImport(
+    val isImage: Boolean,
+    val assignTarget: String,
+    val uris: List<Uri> = emptyList(),
+    val treeUri: Uri? = null
+)
+
 @Composable
 fun TrainTestScreen(
     uiState: ExecuLabUiState,
     onSelectTrainingModel: (WorkspaceFile) -> Unit,
-    onSelectDataset: (WorkspaceFile) -> Unit,
-    onSelectValDataset: (WorkspaceFile) -> Unit,
+    onSelectTrainModalityDataset: (ModalityDataset) -> Unit,
+    onSelectValModalityDataset: (ModalityDataset) -> Unit,
+    onImportMediaUris: (List<Uri>, String, String, Boolean, String) -> Unit,
+    onImportFolderTree: (Uri, String, String, Boolean, String) -> Unit,
     onSetHyperparams: (Int?, Float?, Int?) -> Unit,
     onSelectConfig: (WorkspaceFile) -> Unit,
     onUpdateConfig: ((PipelineConfig) -> PipelineConfig) -> Unit,
@@ -114,6 +135,70 @@ fun TrainTestScreen(
 ) {
     val focusManager = LocalFocusManager.current
     val cfg = uiState.activeConfig
+    val filteredDatasets = remember(uiState.modalityDatasets, cfg.taskType) {
+        ModalityDatasetCodec.filterForTask(uiState.modalityDatasets, cfg.taskType)
+    }
+    var pendingImport by remember { mutableStateOf<PendingMediaImport?>(null) }
+    var importAssignTarget by remember { mutableStateOf("train") }
+    var importExpectsImage by remember { mutableStateOf(true) }
+
+    val multiPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 40)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            pendingImport = PendingMediaImport(
+                isImage = true,
+                assignTarget = importAssignTarget,
+                uris = uris,
+                treeUri = null
+            )
+        }
+    }
+
+    val multiAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            pendingImport = PendingMediaImport(
+                isImage = false,
+                assignTarget = importAssignTarget,
+                uris = uris,
+                treeUri = null
+            )
+        }
+    }
+
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            pendingImport = PendingMediaImport(
+                isImage = importExpectsImage,
+                assignTarget = importAssignTarget,
+                uris = emptyList(),
+                treeUri = treeUri
+            )
+        }
+    }
+
+    fun launchMediaImport(target: String, isImage: Boolean) {
+        importAssignTarget = target
+        importExpectsImage = isImage
+        if (isImage) {
+            multiPhotoLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } else {
+            multiAudioLauncher.launch(arrayOf("audio/*"))
+        }
+    }
+
+    fun launchFolderImport(target: String, isImage: Boolean) {
+        importAssignTarget = target
+        importExpectsImage = isImage
+        folderTreeLauncher.launch(null)
+    }
+
     var epochsText by remember { mutableStateOf(uiState.epochs.toString()) }
     var lrText by remember { mutableStateOf(formatLearningRate(uiState.learningRate)) }
     var batchText by remember { mutableStateOf(uiState.batchSize.toString()) }
@@ -253,28 +338,159 @@ fun TrainTestScreen(
                         }
                     }
 
+                    val selectedTrainSummary = uiState.selectedTrainModalityDataset?.summary
                     CompactDropdownPill(
                         label = "Train",
-                        value = uiState.selectedDataset?.name ?: "Select",
+                        value = uiState.selectedTrainModalityDataset?.let { ds ->
+                            "${ds.displayName} (${ds.kind.badge})"
+                        } ?: when (cfg.taskType) {
+                            ModelTaskType.IMAGE_VISION -> "Pick Image Set"
+                            ModelTaskType.AUDIO_SPECTRUM -> "Pick Audio Set"
+                            else -> "Select"
+                        },
                         accent = EmeraldValid,
-                        enabled = !uiState.isTraining && uiState.datasetsList.isNotEmpty(),
+                        enabled = !uiState.isTraining,
                         expanded = showTrainMenu,
                         onExpandChange = { showTrainMenu = it }
                     ) {
-                        uiState.datasetsList.forEach { ds ->
-                            val isSel = ds == uiState.selectedDataset
+                        if (cfg.taskType == ModelTaskType.IMAGE_VISION) {
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = ds.name,
-                                        color = if (isSel) EmeraldValid else TextPrimary,
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                        text = "+ Pick Images (Gallery)",
+                                        color = CyanVulkan,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 },
                                 onClick = {
                                     showTrainMenu = false
-                                    onSelectDataset(ds)
+                                    launchMediaImport("train", isImage = true)
                                 }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "+ Import Image Folder",
+                                        color = EmeraldValid,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                onClick = {
+                                    showTrainMenu = false
+                                    launchFolderImport("train", isImage = true)
+                                }
+                            )
+                            if (filteredDatasets.isNotEmpty()) {
+                                HorizontalDivider(color = ObsidianBorder)
+                            }
+                        } else if (cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "+ Pick Audio Files",
+                                        color = AmberXNNPACK,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                onClick = {
+                                    showTrainMenu = false
+                                    launchMediaImport("train", isImage = false)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "+ Import Audio Folder",
+                                        color = EmeraldValid,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                onClick = {
+                                    showTrainMenu = false
+                                    launchFolderImport("train", isImage = false)
+                                }
+                            )
+                            if (filteredDatasets.isNotEmpty()) {
+                                HorizontalDivider(color = ObsidianBorder)
+                            }
+                        }
+
+                        if (filteredDatasets.isEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("No datasets in /datasets", color = TextMuted) },
+                                onClick = { showTrainMenu = false }
+                            )
+                        } else {
+                            filteredDatasets.forEach { ds ->
+                                val isSel = ds.id == uiState.selectedTrainModalityDataset?.id
+                                val isNativeModality = ds.kind.taskType == cfg.taskType
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            DatasetKindTag(ds.kind.badge, isNativeModality)
+                                            Column {
+                                                Text(
+                                                    text = ds.displayName,
+                                                    color = when {
+                                                        isSel -> EmeraldValid
+                                                        isNativeModality -> TextPrimary
+                                                        else -> TextMuted
+                                                    },
+                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                                Text(
+                                                    text = if (isNativeModality) ds.summary else "${ds.summary} · other task",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = TextMuted
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        showTrainMenu = false
+                                        onSelectTrainModalityDataset(ds)
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (cfg.taskType == ModelTaskType.IMAGE_VISION || cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                        val isImgTask = cfg.taskType == ModelTaskType.IMAGE_VISION
+                        InlineActionPill(
+                            text = if (isImgTask) "+ Images" else "+ Audio",
+                            icon = if (isImgTask) Icons.Default.AddPhotoAlternate else Icons.Default.AudioFile,
+                            accent = if (isImgTask) CyanVulkan else AmberXNNPACK,
+                            enabled = !uiState.isTraining,
+                            testTag = "import_train_media_button",
+                            onClick = { launchMediaImport("train", isImage = isImgTask) }
+                        )
+                        InlineActionPill(
+                            text = "+ Folder",
+                            icon = Icons.Default.CreateNewFolder,
+                            accent = EmeraldValid,
+                            enabled = !uiState.isTraining,
+                            testTag = "import_train_folder_button",
+                            onClick = { launchFolderImport("train", isImage = isImgTask) }
+                        )
+                    }
+
+                    if (selectedTrainSummary != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(ObsidianVoid)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = selectedTrainSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1
                             )
                         }
                     }
@@ -515,7 +731,7 @@ fun TrainTestScreen(
                         onSetHyperparams(clampedEp, clampedLr, clampedBs)
                         onStartTraining()
                     },
-                    enabled = uiState.selectedTrainingModel != null && uiState.selectedDataset != null,
+                    enabled = uiState.selectedTrainingModel != null && uiState.selectedTrainModalityDataset != null,
                     colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
@@ -766,7 +982,7 @@ fun TrainTestScreen(
 
                     Button(
                         onClick = onRunValidation,
-                        enabled = !uiState.isTraining && uiState.datasetsList.isNotEmpty(),
+                        enabled = !uiState.isTraining && (uiState.selectedValModalityDataset != null || uiState.selectedTrainModalityDataset != null),
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldValid, contentColor = ObsidianVoid),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -797,28 +1013,98 @@ fun TrainTestScreen(
                 ) {
                     CompactDropdownPill(
                         label = "Val",
-                        value = uiState.selectedValDataset?.name ?: "Select",
+                        value = uiState.selectedValModalityDataset?.let { ds ->
+                            "${ds.displayName} (${ds.kind.badge})"
+                        } ?: when (cfg.taskType) {
+                            ModelTaskType.IMAGE_VISION -> "Pick Image Set"
+                            ModelTaskType.AUDIO_SPECTRUM -> "Pick Audio Set"
+                            else -> "Select"
+                        },
                         accent = EmeraldValid,
-                        enabled = !uiState.isTraining && uiState.datasetsList.isNotEmpty(),
+                        enabled = !uiState.isTraining,
                         expanded = showValDsMenu,
                         onExpandChange = { showValDsMenu = it }
                     ) {
-                        uiState.datasetsList.forEach { ds ->
-                            val isSel = ds == uiState.selectedValDataset
+                        if (cfg.taskType == ModelTaskType.IMAGE_VISION) {
+                            DropdownMenuItem(
+                                text = { Text("+ Pick Validation Images", color = CyanVulkan, fontWeight = FontWeight.Bold) },
+                                onClick = {
+                                    showValDsMenu = false
+                                    launchMediaImport("val", isImage = true)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("+ Import Validation Folder", color = EmeraldValid, fontWeight = FontWeight.Bold) },
+                                onClick = {
+                                    showValDsMenu = false
+                                    launchFolderImport("val", isImage = true)
+                                }
+                            )
+                            if (filteredDatasets.isNotEmpty()) HorizontalDivider(color = ObsidianBorder)
+                        } else if (cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                            DropdownMenuItem(
+                                text = { Text("+ Pick Validation Audio", color = AmberXNNPACK, fontWeight = FontWeight.Bold) },
+                                onClick = {
+                                    showValDsMenu = false
+                                    launchMediaImport("val", isImage = false)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("+ Import Validation Folder", color = EmeraldValid, fontWeight = FontWeight.Bold) },
+                                onClick = {
+                                    showValDsMenu = false
+                                    launchFolderImport("val", isImage = false)
+                                }
+                            )
+                            if (filteredDatasets.isNotEmpty()) HorizontalDivider(color = ObsidianBorder)
+                        }
+
+                        filteredDatasets.forEach { ds ->
+                            val isSel = ds.id == uiState.selectedValModalityDataset?.id
+                            val isNativeModality = ds.kind.taskType == cfg.taskType
                             DropdownMenuItem(
                                 text = {
-                                    Text(
-                                        text = ds.name,
-                                        color = if (isSel) EmeraldValid else TextPrimary,
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        DatasetKindTag(ds.kind.badge, isNativeModality)
+                                        Column {
+                                            Text(
+                                                text = ds.displayName,
+                                                color = when {
+                                                    isSel -> EmeraldValid
+                                                    isNativeModality -> TextPrimary
+                                                    else -> TextMuted
+                                                },
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                            Text(
+                                                text = ds.summary,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = TextMuted
+                                            )
+                                        }
+                                    }
                                 },
                                 onClick = {
                                     showValDsMenu = false
-                                    onSelectValDataset(ds)
+                                    onSelectValModalityDataset(ds)
                                 }
                             )
                         }
+                    }
+
+                    if (cfg.taskType == ModelTaskType.IMAGE_VISION || cfg.taskType == ModelTaskType.AUDIO_SPECTRUM) {
+                        val isImgTask = cfg.taskType == ModelTaskType.IMAGE_VISION
+                        InlineActionPill(
+                            text = if (isImgTask) "+ Val Imgs" else "+ Val Aud",
+                            icon = if (isImgTask) Icons.Default.AddPhotoAlternate else Icons.Default.AudioFile,
+                            accent = if (isImgTask) CyanVulkan else AmberXNNPACK,
+                            enabled = !uiState.isTraining,
+                            testTag = "import_val_media_button",
+                            onClick = { launchMediaImport("val", isImage = isImgTask) }
+                        )
                     }
 
                     // Inline Target% Input + Presets Dropdown
@@ -974,8 +1260,14 @@ fun TrainTestScreen(
                         )
                     }
                 } ?: run {
+                    val valHint = when (cfg.taskType) {
+                        ModelTaskType.IMAGE_VISION -> "Select or import a validation image set & tap 'Evaluate Set' to benchmark accuracy and latency."
+                        ModelTaskType.AUDIO_SPECTRUM -> "Select or import validation audio clips & tap 'Evaluate Set' to benchmark accuracy and latency."
+                        ModelTaskType.TEXT_GENERATION -> "Select a validation sequence corpus & tap 'Evaluate Set' to benchmark perplexity and latency."
+                        ModelTaskType.TABULAR_CLASSIFICATION -> "Select validation CSV & tap 'Evaluate Set' to benchmark accuracy, loss, and latency."
+                    }
                     Text(
-                        text = "Select validation CSV & tap 'Evaluate Set' to benchmark accuracy, loss, and latency.",
+                        text = valHint,
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )
@@ -984,6 +1276,240 @@ fun TrainTestScreen(
         }
 
         Spacer(modifier = Modifier.height(78.dp))
+    }
+
+    pendingImport?.let { importReq ->
+        val existingMatching = remember(uiState.modalityDatasets, importReq.isImage) {
+            uiState.modalityDatasets.filter {
+                if (importReq.isImage) it.isImage else it.isAudio
+            }
+        }
+        val defaultDsName = remember(importReq) {
+            val currentSel = if (importReq.assignTarget == "val") {
+                uiState.selectedValModalityDataset
+            } else {
+                uiState.selectedTrainModalityDataset
+            }
+            if (currentSel != null && ((importReq.isImage && currentSel.isImage) || (!importReq.isImage && currentSel.isAudio)) && currentSel.rootFile.isDirectory) {
+                currentSel.displayName
+            } else {
+                val base = if (importReq.isImage) "image" else "audio"
+                if (importReq.assignTarget == "val") "${base}_val" else "${base}_train"
+            }
+        }
+        val defaultCls = remember(importReq, cfg.classLabels) {
+            cfg.classLabels.firstOrNull()?.takeIf { it.isNotBlank() } ?: "class_0"
+        }
+
+        var datasetName by remember(importReq) { mutableStateOf(defaultDsName) }
+        var classLabel by remember(importReq) { mutableStateOf(defaultCls) }
+        val suggestedClasses = remember(cfg.classLabels, existingMatching, datasetName) {
+            val fromDs = existingMatching.find { it.displayName == datasetName }?.classLabels.orEmpty()
+            (cfg.classLabels + fromDs + listOf("class_0", "class_1"))
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(8)
+        }
+
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            containerColor = ObsidianSurface,
+            title = {
+                Text(
+                    text = when {
+                        importReq.treeUri != null && importReq.isImage -> "Import Image Dataset Folder"
+                        importReq.treeUri != null -> "Import Audio Dataset Folder"
+                        importReq.isImage -> "Import ${importReq.uris.size} Images"
+                        else -> "Import ${importReq.uris.size} Audio Clips"
+                    },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (importReq.treeUri != null) {
+                            "Subfolders in the chosen directory become class labels automatically. Loose files use the fallback class below."
+                        } else {
+                            "Saved to /datasets/<dataset>/<class>/ so you can add multiple classes to the same dataset."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+
+                    OutlinedTextField(
+                        value = datasetName,
+                        onValueChange = { datasetName = it },
+                        label = { Text("Dataset Name", style = MaterialTheme.typography.labelSmall) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = CyanVulkan,
+                            unfocusedBorderColor = ObsidianBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (existingMatching.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            existingMatching.filter { it.rootFile.isDirectory }.forEach { ds ->
+                                val isSel = datasetName == ds.displayName
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSel) CyanVulkan.copy(alpha = 0.2f) else ObsidianElevated)
+                                        .border(1.dp, if (isSel) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
+                                        .clickable { datasetName = ds.displayName }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = ds.displayName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSel) CyanVulkan else TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = classLabel,
+                        onValueChange = { classLabel = it },
+                        label = {
+                            Text(
+                                text = if (importReq.treeUri != null) "Fallback Class Label" else "Class Label",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = EmeraldValid,
+                            unfocusedBorderColor = ObsidianBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        suggestedClasses.forEach { cls ->
+                            val isSel = classLabel == cls
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSel) EmeraldValid.copy(alpha = 0.2f) else ObsidianElevated)
+                                    .border(1.dp, if (isSel) EmeraldValid else ObsidianBorder, RoundedCornerShape(6.dp))
+                                    .clickable { classLabel = cls }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = cls,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSel) EmeraldValid else TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = importReq.assignTarget
+                        val isImg = importReq.isImage
+                        val tree = importReq.treeUri
+                        val uris = importReq.uris
+                        val finalDs = datasetName.ifBlank { if (isImg) "image_train" else "audio_train" }
+                        val finalCls = classLabel.ifBlank { "class_0" }
+                        pendingImport = null
+                        if (tree != null) {
+                            onImportFolderTree(tree, finalDs, finalCls, isImg, target)
+                        } else {
+                            onImportMediaUris(uris, finalDs, finalCls, isImg, target)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid)
+                ) {
+                    Text("Import", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImport = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DatasetKindTag(badge: String, emphasized: Boolean) {
+    val accent = when {
+        badge.startsWith("IMG") -> CyanVulkan
+        badge.startsWith("AUD") -> AmberXNNPACK
+        badge == "TXT" -> PurpleTorch
+        else -> EmeraldValid
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (emphasized) accent.copy(alpha = 0.18f) else ObsidianVoid)
+            .border(1.dp, if (emphasized) accent.copy(alpha = 0.6f) else ObsidianBorder, RoundedCornerShape(4.dp))
+            .padding(horizontal = 5.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = badge,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+            color = if (emphasized) accent else TextMuted
+        )
+    }
+}
+
+@Composable
+private fun InlineActionPill(
+    text: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    enabled: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .testTag(testTag)
+            .defaultMinSize(minHeight = 36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = text,
+            tint = if (enabled) accent else TextMuted,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = if (enabled) accent else TextMuted,
+            maxLines = 1
+        )
     }
 }
 
