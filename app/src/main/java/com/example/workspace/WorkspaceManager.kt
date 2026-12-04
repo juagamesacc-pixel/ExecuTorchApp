@@ -1,0 +1,633 @@
+package com.example.workspace
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.Log
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+
+enum class WorkspaceFolder(val dirName: String, val displayName: String, val defaultExt: String) {
+    MODELS("models", "Models", ".pte"),
+    DATASETS("datasets", "Datasets", ".csv"),
+    CONFIGS("configs", "Configs", ".json"),
+    CHECKPOINTS("checkpoints", "Checkpoints", ".pte"),
+    SCRIPTS("scripts", "Scripts", ".py")
+}
+
+data class WorkspaceProject(
+    val name: String,
+    val dir: File,
+    val lastModified: Long
+)
+
+data class WorkspaceFile(
+    val name: String,
+    val projectName: String,
+    val folder: WorkspaceFolder,
+    val file: File,
+    val sizeBytes: Long,
+    val lastModified: Long
+) {
+    val isModelContainer: Boolean
+        get() = name.endsWith(".pte", ignoreCase = true) ||
+            name.endsWith(".bin", ignoreCase = true) ||
+            name.endsWith(".pt", ignoreCase = true) ||
+            name.endsWith(".pth", ignoreCase = true) ||
+            name.endsWith(".onnx", ignoreCase = true) ||
+            name.endsWith(".tflite", ignoreCase = true)
+
+    val isBinary: Boolean
+        get() {
+            val lower = name.lowercase()
+            if (isModelContainer ||
+                lower.endsWith(".so") ||
+                lower.endsWith(".o") ||
+                lower.endsWith(".a") ||
+                lower.endsWith(".zip") ||
+                lower.endsWith(".tar") ||
+                lower.endsWith(".gz") ||
+                lower.endsWith(".png") ||
+                lower.endsWith(".jpg") ||
+                lower.endsWith(".jpeg") ||
+                lower.endsWith(".webp") ||
+                lower.endsWith(".pdf")
+            ) return true
+
+            val textExts = listOf(".py", ".json", ".yaml", ".yml", ".csv", ".txt", ".md", ".log", ".ini", ".cfg", ".toml", ".sh")
+            if (textExts.any { lower.endsWith(it) }) return false
+
+            return try {
+                if (!file.exists() || !file.isFile || file.length() == 0L) return false
+                val buf = ByteArray(minOf(file.length(), 512L).toInt())
+                file.inputStream().use { it.read(buf) }
+                buf.any { it == 0.toByte() }
+            } catch (_: Exception) {
+                false
+            }
+        }
+}
+
+data class ResolvedExternalTarget(
+    val project: WorkspaceProject,
+    val folder: WorkspaceFolder,
+    val file: WorkspaceFile
+)
+
+class WorkspaceManager(private val context: Context) {
+    private val TAG = "WorkspaceManager"
+    private val appFolderName = "ExecuLab"
+
+    fun hasPublicStoragePermission(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun getPublicRootDir(): File {
+        return File(Environment.getExternalStorageDirectory(), appFolderName)
+    }
+
+    private fun getFallbackRootDir(): File {
+        return context.getExternalFilesDir(appFolderName) ?: File(context.filesDir, appFolderName)
+    }
+
+    fun getWorkspaceRoot(): File {
+        if (hasPublicStoragePermission()) {
+            val publicRoot = getPublicRootDir()
+            try {
+                if (!publicRoot.exists()) publicRoot.mkdirs()
+                if (publicRoot.exists() && publicRoot.canWrite()) {
+                    return publicRoot
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Public root unavailable, falling back: ${e.message}")
+            }
+        }
+        val fallback = getFallbackRootDir()
+        if (!fallback.exists()) fallback.mkdirs()
+        return fallback
+    }
+
+    fun migrateSandboxProjectsToPublicStorageIfReady(): Boolean {
+        if (!hasPublicStoragePermission()) return false
+        val publicRoot = getPublicRootDir()
+        val sandboxRoot = getFallbackRootDir()
+        return try {
+            if (!publicRoot.exists()) publicRoot.mkdirs()
+            if (!publicRoot.canWrite()) return false
+            if (sandboxRoot.exists() && sandboxRoot.canonicalPath != publicRoot.canonicalPath) {
+                val sandboxDirs = sandboxRoot.listFiles { f -> f.isDirectory && !f.name.startsWith(".") } ?: emptyArray()
+                for (projDir in sandboxDirs) {
+                    val destProj = File(publicRoot, projDir.name)
+                    if (!destProj.exists()) {
+                        copyDirectoryRecursively(projDir, destProj)
+                        Log.i(TAG, "Migrated project '${projDir.name}' to ${destProj.absolutePath}")
+                    }
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Project migration failed: ${e.message}", e)
+            false
+        }
+    }
+
+    private fun copyDirectoryRecursively(src: File, dst: File) {
+        if (src.isDirectory) {
+            if (!dst.exists()) dst.mkdirs()
+            src.listFiles()?.forEach { child ->
+                copyDirectoryRecursively(child, File(dst, child.name))
+            }
+        } else {
+            if (!dst.exists()) {
+                src.inputStream().use { input ->
+                    dst.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+        }
+    }
+
+    fun initializeWorkspace(): List<WorkspaceProject> {
+        migrateSandboxProjectsToPublicStorageIfReady()
+        val root = getWorkspaceRoot()
+        if (!root.exists()) root.mkdirs()
+
+        val existing = listProjects()
+        if (existing.isEmpty()) {
+            createProject("project1", seedStarterFiles = true)
+        }
+        return listProjects()
+    }
+
+    fun listProjects(): List<WorkspaceProject> {
+        val root = getWorkspaceRoot()
+        val dirs = root.listFiles { f -> f.isDirectory && !f.name.startsWith(".") } ?: return emptyList()
+        return dirs.map { dir ->
+            WorkspaceProject(
+                name = dir.name,
+                dir = dir,
+                lastModified = dir.lastModified()
+            )
+        }.sortedBy { it.name.lowercase() }
+    }
+
+    fun createProject(rawName: String, seedStarterFiles: Boolean = true): WorkspaceProject {
+        val root = getWorkspaceRoot()
+        val sanitized = rawName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val finalName = if (sanitized.isEmpty()) {
+            val nextNum = (listProjects().size + 1)
+            "project$nextNum"
+        } else {
+            sanitized
+        }
+
+        val projDir = File(root, finalName)
+        if (!projDir.exists()) projDir.mkdirs()
+        ensureProjectSubfolders(projDir)
+
+        if (seedStarterFiles) {
+            seedAssetsIntoProject(projDir)
+        }
+
+        return WorkspaceProject(
+            name = projDir.name,
+            dir = projDir,
+            lastModified = projDir.lastModified()
+        )
+    }
+
+    fun ensureProjectSubfolders(projDir: File) {
+        WorkspaceFolder.values().forEach { folder ->
+            val sub = File(projDir, folder.dirName)
+            if (!sub.exists()) sub.mkdirs()
+        }
+    }
+
+    private fun seedAssetsIntoProject(projDir: File) {
+        try {
+            copyAssetFolderIfEmpty("models", File(projDir, WorkspaceFolder.MODELS.dirName))
+            copyAssetFolderIfEmpty("datasets", File(projDir, WorkspaceFolder.DATASETS.dirName))
+            copyAssetFolderIfEmpty("configs", File(projDir, WorkspaceFolder.CONFIGS.dirName))
+            copyAssetFolderIfEmpty("scripts", File(projDir, WorkspaceFolder.SCRIPTS.dirName))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error seeding assets into project ${projDir.name}: ${e.message}", e)
+        }
+    }
+
+    private fun copyAssetFolderIfEmpty(assetDir: String, targetDir: File) {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val existing = targetDir.listFiles()
+        if (existing == null || existing.isEmpty()) {
+            val assetFiles = context.assets.list(assetDir) ?: return
+            for (filename in assetFiles) {
+                try {
+                    context.assets.open("$assetDir/$filename").use { inStream ->
+                        val destFile = File(targetDir, filename)
+                        FileOutputStream(destFile).use { outStream ->
+                            inStream.copyTo(outStream)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to copy asset $filename: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun renameProject(project: WorkspaceProject, newRawName: String): WorkspaceProject? {
+        val sanitized = newRawName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (sanitized.isEmpty()) return null
+        val target = File(getWorkspaceRoot(), sanitized)
+        if (target.exists() && target.absolutePath != project.dir.absolutePath) return null
+        return if (project.dir.renameTo(target)) {
+            WorkspaceProject(target.name, target, target.lastModified())
+        } else {
+            null
+        }
+    }
+
+    fun deleteProject(project: WorkspaceProject): Boolean {
+        return try {
+            project.dir.deleteRecursively()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error deleting project ${project.name}: ${e.message}", e)
+            false
+        }
+    }
+
+    fun getFolderDir(project: WorkspaceProject, folder: WorkspaceFolder): File {
+        val dir = File(project.dir, folder.dirName)
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun matchesRootFolderExtension(fileName: String, folder: WorkspaceFolder): Boolean {
+        val lower = fileName.lowercase()
+        return when (folder) {
+            WorkspaceFolder.MODELS -> lower.endsWith(".pte") || lower.endsWith(".bin") ||
+                lower.endsWith(".pt") || lower.endsWith(".pth") || lower.endsWith(".onnx") || lower.endsWith(".tflite")
+            WorkspaceFolder.DATASETS -> lower.endsWith(".csv")
+            WorkspaceFolder.CONFIGS -> lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
+                lower.endsWith(".ini") || lower.endsWith(".cfg") || lower.endsWith(".toml")
+            WorkspaceFolder.SCRIPTS -> lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".sh")
+            WorkspaceFolder.CHECKPOINTS -> false
+        }
+    }
+
+    fun inferFolderForFileName(fileName: String): WorkspaceFolder {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".csv") -> WorkspaceFolder.DATASETS
+            lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
+                lower.endsWith(".toml") || lower.endsWith(".ini") || lower.endsWith(".cfg") -> WorkspaceFolder.CONFIGS
+            lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") -> WorkspaceFolder.SCRIPTS
+            lower.endsWith(".pte") || lower.endsWith(".bin") ||
+                lower.endsWith(".pt") || lower.endsWith(".pth") ||
+                lower.endsWith(".onnx") || lower.endsWith(".tflite") -> WorkspaceFolder.MODELS
+            else -> WorkspaceFolder.SCRIPTS
+        }
+    }
+
+    fun listFiles(project: WorkspaceProject, folder: WorkspaceFolder): List<WorkspaceFile> {
+        val dir = getFolderDir(project, folder)
+        val folderEntries = (dir.listFiles() ?: emptyArray()).filter { it.isFile }
+        val rootEntries = (project.dir.listFiles() ?: emptyArray())
+            .filter { it.isFile && matchesRootFolderExtension(it.name, folder) }
+
+        val seenPaths = HashSet<String>()
+        val combined = mutableListOf<WorkspaceFile>()
+        (folderEntries + rootEntries).forEach { f ->
+            val key = f.canonicalPath
+            if (seenPaths.add(key)) {
+                combined.add(
+                    WorkspaceFile(
+                        name = f.name,
+                        projectName = project.name,
+                        folder = folder,
+                        file = f,
+                        sizeBytes = f.length(),
+                        lastModified = f.lastModified()
+                    )
+                )
+            }
+        }
+        return combined.sortedByDescending { it.lastModified }
+    }
+
+    fun listAllFilesInProject(project: WorkspaceProject): List<WorkspaceFile> {
+        val all = mutableListOf<WorkspaceFile>()
+        val seen = HashSet<String>()
+        WorkspaceFolder.values().forEach { folder ->
+            listFiles(project, folder).forEach { wf ->
+                if (seen.add(wf.file.canonicalPath)) {
+                    all.add(wf)
+                }
+            }
+        }
+        return all
+    }
+
+    fun readFile(file: WorkspaceFile): String {
+        return try {
+            if (file.isBinary) {
+                "[Binary ExecuTorch Container / Checkpoint - ${file.sizeBytes} bytes]"
+            } else {
+                file.file.readText()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading file ${file.name}: ${e.message}", e)
+            "// Error reading file: ${e.message}"
+        }
+    }
+
+    fun writeFile(file: WorkspaceFile, content: String): Boolean {
+        if (file.isBinary) {
+            Log.w(TAG, "Refusing to overwrite binary file ${file.name} with text content")
+            return false
+        }
+        return try {
+            file.file.writeText(content)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error writing file ${file.name}: ${e.message}", e)
+            false
+        }
+    }
+
+    fun defaultTemplateFor(folder: WorkspaceFolder, fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".py") -> """
+import torch
+import torch.nn as nn
+from executorch.exir import to_edge_transform_and_lower
+from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
+
+class CustomModel(nn.Module):
+    def __init__(self, in_features=4, hidden=16, num_classes=3):
+        super().__init__()
+        self.linear1 = nn.Linear(in_features, hidden)
+        self.relu = nn.ReLU()
+        self.linear2 = nn.Linear(hidden, num_classes)
+
+    def forward(self, x):
+        return self.linear2(self.relu(self.linear1(x)))
+
+if __name__ == "__main__":
+    model = CustomModel().eval()
+    exported = torch.export.export(model, (torch.randn(1, 4),))
+    edge = to_edge_transform_and_lower(exported, partitioner=[VulkanPartitioner()])
+    print("Model lowered for Vulkan successfully")
+""".trimIndent()
+
+            lower.endsWith(".json") -> """
+{
+  "project_name": "custom_pipeline",
+  "model": {
+    "architecture": "MLPClassifier",
+    "input_dim": 4,
+    "hidden_dim": 16,
+    "output_dim": 3,
+    "target_backend": "vulkan"
+  },
+  "training": {
+    "epochs": 25,
+    "batch_size": 16,
+    "learning_rate": 0.05
+  },
+  "remote_export": {
+    "host": "http://10.0.2.2:8000"
+  }
+}
+""".trimIndent()
+
+            lower.endsWith(".yaml") || lower.endsWith(".yml") -> """
+project_name: custom_pipeline
+model:
+  architecture: MLPClassifier
+  input_dim: 4
+  hidden_dim: 16
+  output_dim: 3
+  target_backend: vulkan
+training:
+  epochs: 25
+  batch_size: 16
+  learning_rate: 0.05
+""".trimIndent()
+
+            lower.endsWith(".csv") || folder == WorkspaceFolder.DATASETS ->
+                "f0,f1,f2,f3,label\n5.1,3.5,1.4,0.2,0\n5.9,3.0,4.2,1.5,1\n6.5,3.0,5.5,1.8,2\n"
+
+            else -> ""
+        }
+    }
+
+    fun createFile(
+        project: WorkspaceProject,
+        folder: WorkspaceFolder,
+        rawName: String,
+        initialContent: String = ""
+    ): WorkspaceFile {
+        val trimmed = rawName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val baseName = if (trimmed.isEmpty()) "untitled" else trimmed
+        val finalName = if (baseName.contains(".")) baseName else "$baseName${folder.defaultExt}"
+        val destFile = File(getFolderDir(project, folder), finalName)
+        val contentToWrite = initialContent.ifEmpty { defaultTemplateFor(folder, finalName) }
+        if (!destFile.exists()) {
+            destFile.writeText(contentToWrite)
+        }
+        return WorkspaceFile(
+            name = destFile.name,
+            projectName = project.name,
+            folder = folder,
+            file = destFile,
+            sizeBytes = destFile.length(),
+            lastModified = destFile.lastModified()
+        )
+    }
+
+    fun renameFile(file: WorkspaceFile, newRawName: String): WorkspaceFile? {
+        val sanitized = newRawName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (sanitized.isEmpty()) return null
+        val target = File(file.file.parentFile, sanitized)
+        if (target.exists() && target.absolutePath != file.file.absolutePath) return null
+        return if (file.file.renameTo(target)) {
+            WorkspaceFile(
+                name = target.name,
+                projectName = file.projectName,
+                folder = file.folder,
+                file = target,
+                sizeBytes = target.length(),
+                lastModified = target.lastModified()
+            )
+        } else {
+            null
+        }
+    }
+
+    fun deleteFile(file: WorkspaceFile): Boolean {
+        return try {
+            file.file.delete()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error deleting file ${file.name}: ${e.message}", e)
+            false
+        }
+    }
+
+    fun importFile(
+        project: WorkspaceProject,
+        folder: WorkspaceFolder,
+        fileName: String,
+        inputStream: InputStream
+    ): WorkspaceFile? {
+        return try {
+            val sanitized = fileName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifEmpty { "imported${folder.defaultExt}" }
+            val destFile = File(getFolderDir(project, folder), sanitized)
+            FileOutputStream(destFile).use { out ->
+                inputStream.copyTo(out)
+            }
+            WorkspaceFile(
+                name = destFile.name,
+                projectName = project.name,
+                folder = folder,
+                file = destFile,
+                sizeBytes = destFile.length(),
+                lastModified = destFile.lastModified()
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error importing file $fileName: ${e.message}", e)
+            null
+        }
+    }
+
+    fun exportFileToStream(file: WorkspaceFile, outputStream: OutputStream): Boolean {
+        return try {
+            FileInputStream(file.file).use { input ->
+                input.copyTo(outputStream)
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error exporting file ${file.name}: ${e.message}", e)
+            false
+        }
+    }
+
+    fun queryDisplayName(uri: Uri): String {
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return uri.lastPathSegment?.substringAfterLast("/")?.substringAfterLast(":") ?: "imported_file"
+    }
+
+    fun resolveExternalPath(uri: Uri): String? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return uri.path
+        }
+        val authority = uri.authority ?: ""
+        if (authority == "com.android.externalstorage.documents") {
+            val segs = uri.pathSegments
+            val docIdx = segs.indexOf("document")
+            val rawDocId = if (docIdx >= 0 && docIdx + 1 < segs.size) segs[docIdx + 1] else uri.lastPathSegment
+            if (rawDocId != null && rawDocId.startsWith("primary:", ignoreCase = true)) {
+                val rel = rawDocId.substringAfter(":")
+                return File(Environment.getExternalStorageDirectory(), rel).absolutePath
+            }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val projection = arrayOf(MediaStore.MediaColumns.DATA)
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (idx >= 0) {
+                        val dataPath = cursor.getString(idx)
+                        if (!dataPath.isNullOrBlank()) return dataPath
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    fun resolveExternalUriToProjectFile(uri: Uri): ResolvedExternalTarget? {
+        val rawPath = resolveExternalPath(uri) ?: return null
+        return resolveFilePathToProject(rawPath)
+    }
+
+    fun resolveFilePathToProject(rawPath: String): ResolvedExternalTarget? {
+        val rootPath = getWorkspaceRoot().absolutePath.trimEnd('/')
+        val publicPath = getPublicRootDir().absolutePath.trimEnd('/')
+
+        val normalized = rawPath.replace('\\', '/')
+        val relativeToAppRoot = when {
+            normalized.startsWith("$rootPath/") -> normalized.removePrefix("$rootPath/")
+            normalized.startsWith("$publicPath/") -> normalized.removePrefix("$publicPath/")
+            normalized.contains("/$appFolderName/") -> normalized.substringAfter("/$appFolderName/")
+            else -> return null
+        }
+
+        val parts = relativeToAppRoot.split("/").filter { it.isNotBlank() }
+        if (parts.size < 2) return null
+
+        val projectName = parts[0]
+        val projDir = File(getWorkspaceRoot(), projectName)
+        if (!projDir.exists()) {
+            projDir.mkdirs()
+        }
+        ensureProjectSubfolders(projDir)
+
+        val fileObj = File(rawPath).let { f ->
+            if (f.exists()) f else File(projDir, parts.drop(1).joinToString("/"))
+        }
+        if (!fileObj.exists() || !fileObj.isFile) return null
+
+        val folder = if (parts.size >= 3) {
+            WorkspaceFolder.values().find { it.dirName.equals(parts[1], ignoreCase = true) }
+                ?: inferFolderForFileName(fileObj.name)
+        } else {
+            inferFolderForFileName(fileObj.name)
+        }
+
+        val project = WorkspaceProject(projDir.name, projDir, projDir.lastModified())
+        val wsFile = WorkspaceFile(
+            name = fileObj.name,
+            projectName = project.name,
+            folder = folder,
+            file = fileObj,
+            sizeBytes = fileObj.length(),
+            lastModified = fileObj.lastModified()
+        )
+        return ResolvedExternalTarget(project, folder, wsFile)
+    }
+}

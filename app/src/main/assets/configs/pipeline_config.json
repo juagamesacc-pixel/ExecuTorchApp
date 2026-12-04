@@ -1,0 +1,27 @@
+{
+  "project_name": "iris_vulkan_classifier",
+  "version": "1.0.0",
+  "model": {
+    "architecture": "MLPClassifier",
+    "input_dim": 4,
+    "hidden_dim": 16,
+    "output_dim": 3,
+    "activation": "relu",
+    "target_backend": "vulkan",
+    "fallback_backend": "xnnpack"
+  },
+  "training": {
+    "epochs": 30,
+    "batch_size": 16,
+    "learning_rate": 0.05,
+    "momentum": 0.9,
+    "optimizer": "SGD",
+    "loss_function": "cross_entropy",
+    "save_checkpoint_interval": 5
+  },
+  "remote_export": {
+    "host": "http://10.0.2.2:8000",
+    "endpoint": "/export/vulkan",
+    "timeout_sec": 45
+  }
+}
