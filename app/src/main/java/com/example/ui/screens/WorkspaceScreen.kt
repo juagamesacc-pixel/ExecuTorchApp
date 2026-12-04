@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -33,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Layers
@@ -43,6 +48,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +73,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -85,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.ExecuLabUiState
 import com.example.ui.InspectorSheetType
+import com.example.ui.components.MarkdownMessageContent
 import com.example.ui.theme.AmberXNNPACK
 import com.example.ui.theme.CodeGutter
 import com.example.ui.theme.CrimsonAlert
@@ -424,8 +432,10 @@ fun WorkspaceScreen(
                     .weight(1f)
             )
         } else {
-            // Syntax-Highlighted Code & Config Editor
+            // Syntax-Highlighted Code & Config Editor (plus Markdown Preview for reports/.md)
+            val context = LocalContext.current
             val isPy = selectedFile.name.endsWith(".py", ignoreCase = true)
+            val isMarkdown = selectedFile.name.endsWith(".md", ignoreCase = true)
             val isConfigFile = selectedFile.name.endsWith(".json", ignoreCase = true) ||
                 selectedFile.name.endsWith(".yaml", ignoreCase = true) ||
                 selectedFile.name.endsWith(".yml", ignoreCase = true)
@@ -433,6 +443,9 @@ fun WorkspaceScreen(
                 CodeSyntaxVisualTransformation(selectedFile.name)
             }
             val fileKey = selectedFile.file.absolutePath
+            var previewMarkdown by remember(fileKey) {
+                mutableStateOf(selectedFile.folder == WorkspaceFolder.REPORTS)
+            }
             var textFieldValue by remember(fileKey) {
                 mutableStateOf(
                     TextFieldValue(
@@ -558,6 +571,32 @@ fun WorkspaceScreen(
                                     Icon(Icons.Default.Settings, contentDescription = "Apply Config", modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Apply", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                                }
+                            }
+
+                            if (isMarkdown) {
+                                Button(
+                                    onClick = { previewMarkdown = !previewMarkdown },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (previewMarkdown) CyanVulkan else ObsidianVoid,
+                                        contentColor = if (previewMarkdown) ObsidianVoid else CyanVulkan
+                                    ),
+                                    shape = RoundedCornerShape(6.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .testTag("toggle_markdown_preview_button")
+                                        .height(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (previewMarkdown) Icons.Default.Edit else Icons.Default.Visibility,
+                                        contentDescription = if (previewMarkdown) "Switch to Markdown Editor" else "Preview Markdown",
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (previewMarkdown) "Edit" else "Preview",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                                    )
                                 }
                             }
 
@@ -690,113 +729,135 @@ fun WorkspaceScreen(
                         }
                     }
 
-                    // Editor Text Area with synchronized Line Number Gutter, cursor bring-into-view, and horizontal scroll
-                    val vScrollState = rememberScrollState()
-                    val hScrollState = rememberScrollState()
-                    val bringIntoViewRequester = remember(fileKey) { BringIntoViewRequester() }
-                    var textLayoutResult by remember(fileKey) { mutableStateOf<TextLayoutResult?>(null) }
-                    var isEditorFocused by remember(fileKey) { mutableStateOf(false) }
-                    var editorViewportHeightPx by remember { mutableIntStateOf(0) }
-
-                    LaunchedEffect(
-                        textFieldValue.selection,
-                        textFieldValue.text,
-                        imeBottomPx,
-                        editorViewportHeightPx,
-                        isEditorFocused,
-                        textLayoutResult
-                    ) {
-                        val layout = textLayoutResult ?: return@LaunchedEffect
-                        if (!isEditorFocused) return@LaunchedEffect
-                        if (layout.layoutInput.text.text != textFieldValue.text) return@LaunchedEffect
-
-                        val safeOffset = textFieldValue.selection.end.coerceIn(0, layout.layoutInput.text.length)
-                        val cursorRect = layout.getCursorRect(safeOffset)
-                        val extraBottomPx = with(density) { 56.dp.toPx() }
-                        val extraSidePx = with(density) { 40.dp.toPx() }
-                        val targetRect = Rect(
-                            left = (cursorRect.left - extraSidePx).coerceAtLeast(0f),
-                            top = (cursorRect.top - 16f).coerceAtLeast(0f),
-                            right = cursorRect.right + extraSidePx,
-                            bottom = cursorRect.bottom + extraBottomPx
-                        )
-                        bringIntoViewRequester.bringIntoView(targetRect)
-                    }
-
-                    val lineCount = maxOf(1, textFieldValue.text.lines().size)
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .onSizeChanged { editorViewportHeightPx = it.height }
-                            .verticalScroll(vScrollState)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                textFieldValue = textFieldValue.copy(
-                                    selection = TextRange(textFieldValue.text.length)
-                                )
-                                focusRequester.requestFocus()
-                            }
-                            .padding(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
+                    if (isMarkdown && previewMarkdown) {
                         Column(
                             modifier = Modifier
-                                .width(36.dp)
-                                .padding(end = 8.dp, bottom = 96.dp),
-                            horizontalAlignment = Alignment.End
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("markdown_report_preview")
                         ) {
-                            for (i in 1..lineCount) {
-                                Text(
-                                    text = "$i",
-                                    style = TextStyle(
+                            MarkdownMessageContent(
+                                markdown = uiState.editorText,
+                                onCopyCode = { code ->
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("ExecuLab Snippet", code))
+                                    Toast.makeText(context, "Copied snippet to clipboard", Toast.LENGTH_SHORT).show()
+                                },
+                                baseFontSizeSp = 13f,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(64.dp))
+                        }
+                    } else {
+                        // Editor Text Area with synchronized Line Number Gutter, cursor bring-into-view, and horizontal scroll
+                        val vScrollState = rememberScrollState()
+                        val hScrollState = rememberScrollState()
+                        val bringIntoViewRequester = remember(fileKey) { BringIntoViewRequester() }
+                        var textLayoutResult by remember(fileKey) { mutableStateOf<TextLayoutResult?>(null) }
+                        var isEditorFocused by remember(fileKey) { mutableStateOf(false) }
+                        var editorViewportHeightPx by remember { mutableIntStateOf(0) }
+
+                        LaunchedEffect(
+                            textFieldValue.selection,
+                            textFieldValue.text,
+                            imeBottomPx,
+                            editorViewportHeightPx,
+                            isEditorFocused,
+                            textLayoutResult
+                        ) {
+                            val layout = textLayoutResult ?: return@LaunchedEffect
+                            if (!isEditorFocused) return@LaunchedEffect
+                            if (layout.layoutInput.text.text != textFieldValue.text) return@LaunchedEffect
+
+                            val safeOffset = textFieldValue.selection.end.coerceIn(0, layout.layoutInput.text.length)
+                            val cursorRect = layout.getCursorRect(safeOffset)
+                            val extraBottomPx = with(density) { 56.dp.toPx() }
+                            val extraSidePx = with(density) { 40.dp.toPx() }
+                            val targetRect = Rect(
+                                left = (cursorRect.left - extraSidePx).coerceAtLeast(0f),
+                                top = (cursorRect.top - 16f).coerceAtLeast(0f),
+                                right = cursorRect.right + extraSidePx,
+                                bottom = cursorRect.bottom + extraBottomPx
+                            )
+                            bringIntoViewRequester.bringIntoView(targetRect)
+                        }
+
+                        val lineCount = maxOf(1, textFieldValue.text.lines().size)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .onSizeChanged { editorViewportHeightPx = it.height }
+                                .verticalScroll(vScrollState)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {
+                                    textFieldValue = textFieldValue.copy(
+                                        selection = TextRange(textFieldValue.text.length)
+                                    )
+                                    focusRequester.requestFocus()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 8.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(36.dp)
+                                    .padding(end = 8.dp, bottom = 96.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                for (i in 1..lineCount) {
+                                    Text(
+                                        text = "$i",
+                                        style = TextStyle(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 12.sp,
+                                            lineHeight = 19.sp,
+                                            color = CodeGutter
+                                        )
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(hScrollState)
+                            ) {
+                                BasicTextField(
+                                    value = textFieldValue,
+                                    onValueChange = { updated ->
+                                        val textChanged = updated.text != textFieldValue.text
+                                        textFieldValue = updated
+                                        if (textChanged) {
+                                            onEditorTextChanged(updated.text)
+                                        }
+                                    },
+                                    onTextLayout = { textLayoutResult = it },
+                                    visualTransformation = syntaxTransformation,
+                                    textStyle = TextStyle(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         fontSize = 12.sp,
                                         lineHeight = 19.sp,
-                                        color = CodeGutter
-                                    )
+                                        color = TextPrimary
+                                    ),
+                                    cursorBrush = SolidColor(CyanVulkan),
+                                    modifier = Modifier
+                                        .testTag("code_editor_field")
+                                        .focusRequester(focusRequester)
+                                        .onFocusChanged { isEditorFocused = it.isFocused }
+                                        .bringIntoViewRequester(bringIntoViewRequester)
+                                        .defaultMinSize(minWidth = 600.dp, minHeight = 180.dp),
+                                    decorationBox = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier.padding(end = 48.dp, bottom = 96.dp)
+                                        ) {
+                                            innerTextField()
+                                        }
+                                    }
                                 )
                             }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(hScrollState)
-                        ) {
-                            BasicTextField(
-                                value = textFieldValue,
-                                onValueChange = { updated ->
-                                    val textChanged = updated.text != textFieldValue.text
-                                    textFieldValue = updated
-                                    if (textChanged) {
-                                        onEditorTextChanged(updated.text)
-                                    }
-                                },
-                                onTextLayout = { textLayoutResult = it },
-                                visualTransformation = syntaxTransformation,
-                                textStyle = TextStyle(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = 12.sp,
-                                    lineHeight = 19.sp,
-                                    color = TextPrimary
-                                ),
-                                cursorBrush = SolidColor(CyanVulkan),
-                                modifier = Modifier
-                                    .testTag("code_editor_field")
-                                    .focusRequester(focusRequester)
-                                    .onFocusChanged { isEditorFocused = it.isFocused }
-                                    .bringIntoViewRequester(bringIntoViewRequester)
-                                    .defaultMinSize(minWidth = 600.dp, minHeight = 180.dp),
-                                decorationBox = { innerTextField ->
-                                    Box(
-                                        modifier = Modifier.padding(end = 48.dp, bottom = 96.dp)
-                                    ) {
-                                        innerTextField()
-                                    }
-                                }
-                            )
                         }
                     }
                 }

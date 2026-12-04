@@ -78,33 +78,73 @@ class AiProviderStore(context: Context) {
         private const val KEY_ACTIVE_PROVIDER_ID = "active_provider_id"
         private const val KEY_ACTIVE_GEMINI_MODEL = "active_gemini_model"
         private const val KEY_BUILTINS_SEEDED_V1 = "builtins_seeded_v1"
+        private const val KEY_GEMINI_API_KEYS_JSON = "built_in_gemini_api_keys_json"
+        private const val KEY_GEMINI_NEXT_KEY_INDEX = "built_in_gemini_next_key_index"
         const val FIREBASE_GEMINI_ID = "firebase_gemini_default"
         const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_GEMINI_API_KEY_MODEL = "gemini-2.5-flash"
         const val BUILTIN_OPENROUTER_ID = "builtin_openrouter"
         const val BUILTIN_NVIDIA_ID = "builtin_nvidia"
 
-        fun supportedGeminiModels(): List<ProviderModelOption> = listOf(
+        val FIREBASE_PREVIEW_GEMINI_MODELS = setOf(
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-4-argon"
+        )
+
+        fun directGeminiApiModels(): List<ProviderModelOption> = listOf(
             ProviderModelOption(
-                id = "gemini-4-hydrogen",
-                displayName = "Gemini 4 Hydrogen (Default • Thinking LOW)",
+                id = "gemini-2.5-flash",
+                displayName = "Gemini 2.5 Flash (API Key Default)",
                 isFree = false
             ),
             ProviderModelOption(
-                id = "gemini-3.5-flash-lite",
-                displayName = "Gemini 3.5 Flash-Lite (Fast • Thinking MINIMAL)",
+                id = "gemini-2.5-flash-lite",
+                displayName = "Gemini 2.5 Flash-Lite (Fast API Key)",
                 isFree = false
             ),
             ProviderModelOption(
-                id = "gemini-3.8-flash",
-                displayName = "Gemini 3.8 Flash (Thinking LOW)",
+                id = "gemini-2.5-pro",
+                displayName = "Gemini 2.5 Pro (API Key)",
                 isFree = false
             ),
             ProviderModelOption(
-                id = "gemini-4-argon",
-                displayName = "Gemini 4 Argon (Deep Reasoning • Blaze)",
+                id = "gemini-2.0-flash",
+                displayName = "Gemini 2.0 Flash (API Key)",
                 isFree = false
             )
         )
+
+        fun supportedGeminiModels(hasApiKeys: Boolean = false): List<ProviderModelOption> {
+            val firebaseModels = listOf(
+                ProviderModelOption(
+                    id = "gemini-4-hydrogen",
+                    displayName = "Gemini 4 Hydrogen (Firebase • Thinking LOW)",
+                    isFree = false
+                ),
+                ProviderModelOption(
+                    id = "gemini-3.5-flash-lite",
+                    displayName = "Gemini 3.5 Flash-Lite (Firebase • Thinking MINIMAL)",
+                    isFree = false
+                ),
+                ProviderModelOption(
+                    id = "gemini-3.8-flash",
+                    displayName = "Gemini 3.8 Flash (Firebase • Thinking LOW)",
+                    isFree = false
+                ),
+                ProviderModelOption(
+                    id = "gemini-4-argon",
+                    displayName = "Gemini 4 Argon (Firebase • Deep Reasoning)",
+                    isFree = false
+                )
+            )
+            return if (hasApiKeys) {
+                directGeminiApiModels() + firebaseModels
+            } else {
+                firebaseModels + directGeminiApiModels()
+            }
+        }
 
         fun openRouterDefaultConfig(): CustomAiProviderConfig = CustomAiProviderConfig(
             id = BUILTIN_OPENROUTER_ID,
@@ -156,6 +196,45 @@ class AiProviderStore(context: Context) {
 
     fun setActiveGeminiModel(modelName: String) = synchronized(lock) {
         prefs.edit().putString(KEY_ACTIVE_GEMINI_MODEL, modelName.trim().ifBlank { DEFAULT_GEMINI_MODEL }).commit()
+    }
+
+    fun getGeminiApiKeys(): List<String> = synchronized(lock) {
+        val raw = prefs.getString(KEY_GEMINI_API_KEYS_JSON, null) ?: return@synchronized emptyList()
+        return@synchronized try {
+            val arr = JSONArray(raw)
+            (0 until arr.length())
+                .mapNotNull { arr.optString(it).trim().takeIf { k -> k.isNotEmpty() } }
+                .distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setGeminiApiKeys(keys: List<String>): List<String> = synchronized(lock) {
+        val sanitized = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val arr = JSONArray(sanitized)
+        val currentIdx = prefs.getInt(KEY_GEMINI_NEXT_KEY_INDEX, 0)
+        val clampedIdx = if (sanitized.isEmpty()) 0 else (currentIdx % sanitized.size)
+        prefs.edit()
+            .putString(KEY_GEMINI_API_KEYS_JSON, arr.toString())
+            .putInt(KEY_GEMINI_NEXT_KEY_INDEX, clampedIdx)
+            .commit()
+        sanitized
+    }
+
+    fun nextRoundRobinGeminiKey(): AllocatedApiKey? = synchronized(lock) {
+        val keys = getGeminiApiKeys()
+        if (keys.isEmpty()) return@synchronized null
+        val currentIdx = prefs.getInt(KEY_GEMINI_NEXT_KEY_INDEX, 0)
+        val safeIdx = ((currentIdx % keys.size) + keys.size) % keys.size
+        val selected = keys[safeIdx]
+        val nextIdx = (safeIdx + 1) % keys.size
+        prefs.edit().putInt(KEY_GEMINI_NEXT_KEY_INDEX, nextIdx).commit()
+        AllocatedApiKey(
+            key = selected,
+            slotNumber = safeIdx + 1,
+            totalKeys = keys.size
+        )
     }
 
     fun listProviders(): List<CustomAiProviderConfig> = synchronized(lock) {

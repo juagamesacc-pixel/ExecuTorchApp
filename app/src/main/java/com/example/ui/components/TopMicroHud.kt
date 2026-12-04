@@ -126,7 +126,7 @@ fun TopMicroHud(
                         .size(8.dp)
                         .clip(CircleShape)
                         .background(
-                            if (uiState.isTraining || uiState.cameraActive || uiState.audioActive) {
+                            if (uiState.isTraining || uiState.isAgentRunning || uiState.cameraActive || uiState.audioActive) {
                                 CyanVulkan.copy(alpha = pulseAlpha)
                             } else {
                                 EmeraldValid

@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -66,7 +68,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -151,6 +155,32 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) {
                     viewModel.refreshStorageAccessAndReload()
+                }
+
+                var askedNotificationPermission by remember { mutableStateOf(false) }
+                var pendingAfterNotifPerm by remember { mutableStateOf<(() -> Unit)?>(null) }
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) {
+                    askedNotificationPermission = true
+                    val action = pendingAfterNotifPerm
+                    pendingAfterNotifPerm = null
+                    action?.invoke()
+                }
+
+                val runWithBackgroundNotificationPermission: (() -> Unit) -> Unit = { action ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !askedNotificationPermission &&
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        pendingAfterNotifPerm = action
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        action()
+                    }
                 }
 
                 val requestPublicStorage: () -> Unit = {
@@ -347,6 +377,9 @@ class MainActivity : ComponentActivity() {
                                         uiState = uiState,
                                         viewModel = viewModel,
                                         onRequestPublicStorage = requestPublicStorage,
+                                        onStartTrainingWithNotification = {
+                                            runWithBackgroundNotificationPermission { viewModel.startTraining() }
+                                        },
                                         modifier = Modifier
                                             .weight(1f)
                                             .widthIn(max = 860.dp)
@@ -417,6 +450,9 @@ class MainActivity : ComponentActivity() {
                                     uiState = uiState,
                                     viewModel = viewModel,
                                     onRequestPublicStorage = requestPublicStorage,
+                                    onStartTrainingWithNotification = {
+                                        runWithBackgroundNotificationPermission { viewModel.startTraining() }
+                                    },
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxWidth()
@@ -514,7 +550,12 @@ class MainActivity : ComponentActivity() {
                             isOpen = uiState.isAiOverlayOpen,
                             uiState = uiState,
                             onDismiss = { viewModel.closeAiOverlay() },
-                            onSendPrompt = { viewModel.sendAiPrompt(it) },
+                            onSendPrompt = { prompt ->
+                                runWithBackgroundNotificationPermission { viewModel.sendAiPrompt(prompt) }
+                            },
+                            onStopAgent = { viewModel.stopAgent() },
+                            onClearTodos = { viewModel.clearAgentTodos() },
+                            onClearLedger = { viewModel.clearExperimentLedger() },
                             onRetryLastPrompt = { viewModel.retryLastAiPrompt() },
                             onSelectSession = { viewModel.selectChatSession(it) },
                             onCreateSession = { viewModel.createChatSession() },
@@ -523,6 +564,7 @@ class MainActivity : ComponentActivity() {
                             onOpenReferencedFile = { viewModel.openFileFromAiChip(it) },
                             onSaveSnippetToProject = { path, code -> viewModel.saveSnippetToProject(path, code) },
                             onSelectProvider = { viewModel.selectAiProvider(it) },
+                            onSaveGeminiApiKeys = { keys, model -> viewModel.saveBuiltInGeminiApiKeys(keys, model) },
                             onSaveCustomProvider = { viewModel.saveCustomAiProvider(it) },
                             onDeleteCustomProvider = { viewModel.deleteCustomAiProvider(it) },
                             onFetchModels = { viewModel.fetchModelsForActiveProvider() },
@@ -544,6 +586,7 @@ private fun StudioTabContent(
     uiState: ExecuLabUiState,
     viewModel: ExecuLabViewModel,
     onRequestPublicStorage: () -> Unit,
+    onStartTrainingWithNotification: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier) {
@@ -590,7 +633,7 @@ private fun StudioTabContent(
                         onSelectConfig = { viewModel.selectActiveConfigFile(it) },
                         onUpdateConfig = { viewModel.updateInteractiveConfig(it) },
                         onSaveConfig = { viewModel.saveActiveConfigToFile() },
-                        onStartTraining = { viewModel.startTraining() },
+                        onStartTraining = onStartTrainingWithNotification,
                         onStopTraining = { viewModel.stopTraining() },
                         onSaveCheckpoint = { viewModel.saveTrainingCheckpoint() },
                         onRunValidation = { viewModel.evaluateValidationDataset() },

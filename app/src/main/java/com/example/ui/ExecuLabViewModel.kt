@@ -27,9 +27,12 @@ import com.example.ai.CustomAiProviderConfig
 import com.example.ai.ExecuLabAiAgent
 import com.example.ai.ProviderModelOption
 import com.example.ai.sortProviderModelsFreeFirst
+import com.example.ai.db.AgentTodoEntity
 import com.example.ai.db.ChatMessageEntity
 import com.example.ai.db.ChatSessionEntity
+import com.example.ai.db.ExperimentLedgerEntity
 import com.example.ai.db.ProjectChatRepository
+import com.example.service.ExecuLabTaskCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -200,9 +203,12 @@ data class ExecuLabUiState(
     val isLoadingOlderMessages: Boolean = false,
     val isAgentRunning: Boolean = false,
     val agentStatusText: String? = null,
+    val agentTodos: List<AgentTodoEntity> = emptyList(),
+    val experimentLedger: List<ExperimentLedgerEntity> = emptyList(),
     val chatError: String? = null,
     val activeProviderId: String = AiProviderStore.FIREBASE_GEMINI_ID,
     val activeGeminiModel: String = AiProviderStore.DEFAULT_GEMINI_MODEL,
+    val builtInGeminiApiKeys: List<String> = emptyList(),
     val customProviders: List<CustomAiProviderConfig> = emptyList(),
     val fetchedModelsByProvider: Map<String, List<ProviderModelOption>> = emptyMap(),
     val isFetchingModels: Boolean = false,
@@ -214,13 +220,13 @@ data class ExecuLabUiState(
 )
 
 class ExecuLabViewModel(application: Application) : AndroidViewModel(application) {
-    private val workspaceManager = WorkspaceManager(application)
-    private val exportBridge = PythonExportBridge(application, workspaceManager)
+    private val coordinator = ExecuLabTaskCoordinator.getInstance(application)
+    private val workspaceManager = coordinator.workspaceManager
+    private val exportBridge = coordinator.exportBridge
     private val prefs = application.getSharedPreferences("execulab_prefs", Context.MODE_PRIVATE)
-    private val aiProviderStore = AiProviderStore(application)
-    private val chatRepository = ProjectChatRepository(application)
-    private val aiAgent = ExecuLabAiAgent(workspaceManager, aiProviderStore)
-    private var agentJob: Job? = null
+    private val aiProviderStore = coordinator.aiProviderStore
+    private val chatRepository = coordinator.chatRepository
+    private val aiAgent = coordinator.aiAgent
     private var generationJob: Job? = null
     private var lastSubmittedPrompt: String? = null
     @Volatile
@@ -245,6 +251,125 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<ExecuLabUiState> = _uiState.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            coordinator.isTraining.collect { training ->
+                _uiState.update { it.copy(isTraining = training) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.epochMetrics.collect { metrics ->
+                _uiState.update { it.copy(epochMetrics = metrics) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.activeBackend.collect { backend ->
+                _uiState.update { it.copy(activeBackend = backend) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.validationSummary.collect { summary ->
+                if (summary != null) {
+                    _uiState.update { it.copy(validationSummary = summary) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.isAgentRunning.collect { running ->
+                _uiState.update { it.copy(isAgentRunning = running) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.agentStatusText.collect { status ->
+                _uiState.update { it.copy(agentStatusText = status) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.chatError.collect { err ->
+                _uiState.update { it.copy(chatError = err) }
+            }
+        }
+        viewModelScope.launch {
+            chatRepository.todosFlow.collect { todos ->
+                _uiState.update { it.copy(agentTodos = todos) }
+            }
+        }
+        viewModelScope.launch {
+            chatRepository.ledgerFlow.collect { ledger ->
+                _uiState.update { it.copy(experimentLedger = ledger) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.chatSessionUpdated.collect { updatedSessionId ->
+                val proj = _uiState.value.activeProject ?: return@collect
+                val sessions = chatRepository.listSessions()
+                val currentSession = _uiState.value.activeChatSessionId ?: updatedSessionId
+                val page = chatRepository.loadLatestPage(currentSession, ProjectChatRepository.PAGE_SIZE)
+                _uiState.update { state ->
+                    if (state.activeProject?.name != proj.name) return@update state
+                    state.copy(
+                        chatSessions = sessions,
+                        activeChatSessionId = currentSession,
+                        chatMessages = page.messages,
+                        hasMoreChatMessages = page.hasMoreOlder
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.taskEvents.collect { ev ->
+                val activeProj = _uiState.value.activeProject
+                if (activeProj != null && (ev.projectName.isBlank() || ev.projectName == activeProj.name)) {
+                    refreshWorkspaceFiles()
+                    val selected = _uiState.value.selectedFile
+                    if (ev.targetPathToReload != null && selected != null && !selected.isBinary) {
+                        val rootPrefix = activeProj.dir.canonicalPath.trimEnd('/') + "/"
+                        val openRel = selected.file.canonicalPath.removePrefix(rootPrefix)
+                        if (openRel == ev.targetPathToReload && selected.file.exists()) {
+                            val newBody = withContext(Dispatchers.IO) { workspaceManager.readFile(selected) }
+                            _uiState.update { it.copy(editorText = newBody, isDirty = false) }
+                        }
+                    }
+                    _uiState.update { state ->
+                        val nextCfg = ev.updatedConfig ?: if (ev.discoveredLabels.isNotEmpty() && state.activeConfig.classLabels.isEmpty()) {
+                            state.activeConfig.copy(classLabels = ev.discoveredLabels)
+                        } else {
+                            state.activeConfig
+                        }
+                        val nextMeta = ev.refreshedMeta ?: state.inspectedBinaryMetadata
+                        val nextTrainModel = ev.modelFile ?: state.selectedTrainingModel
+                        val nextInfModel = if (ev.modelFile != null &&
+                            state.selectedInferenceModel?.file?.absolutePath == ev.modelFile.file.absolutePath
+                        ) {
+                            ev.modelFile
+                        } else {
+                            state.selectedInferenceModel
+                        }
+                        state.copy(
+                            activeConfig = nextCfg,
+                            epochs = nextCfg.epochs,
+                            learningRate = nextCfg.learningRate,
+                            batchSize = nextCfg.batchSize,
+                            selectedConfigFile = ev.configFile ?: state.selectedConfigFile,
+                            selectedTrainingModel = nextTrainModel,
+                            selectedInferenceModel = nextInfModel,
+                            inspectedBinaryMetadata = nextMeta,
+                            manualInputs = if (ev.refreshedMeta != null) {
+                                resizedManualInputs(state.manualInputs, ev.refreshedMeta.inputDim, nextCfg)
+                            } else {
+                                state.manualInputs
+                            },
+                            notificationMessage = ev.notificationMessage ?: state.notificationMessage
+                        )
+                    }
+                    if (ev.triggerCharPreview) {
+                        previewNextCharForSeed()
+                    }
+                } else if (ev.notificationMessage != null) {
+                    _uiState.update { it.copy(notificationMessage = ev.notificationMessage) }
+                }
+            }
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             val projects = workspaceManager.initializeWorkspace()
             val hw = ExecuTorchNativeEngine.probeHardware()
@@ -253,23 +378,30 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             val providers = aiProviderStore.listProviders()
             val activeProv = aiProviderStore.getActiveProviderId()
             val activeGemini = aiProviderStore.getActiveGeminiModel()
+            val geminiKeys = aiProviderStore.getGeminiApiKeys()
             val initialCatalog = mapOf(
-                AiProviderStore.FIREBASE_GEMINI_ID to sortProviderModelsFreeFirst(AiProviderStore.supportedGeminiModels())
+                AiProviderStore.FIREBASE_GEMINI_ID to sortProviderModelsFreeFirst(
+                    AiProviderStore.supportedGeminiModels(hasApiKeys = geminiKeys.isNotEmpty())
+                )
             )
             val savedFontSp = prefs.getFloat("chat_font_size_sp", 12.5f).coerceIn(10f, 20f)
             val savedPaddingDp = prefs.getFloat("chat_bubble_padding_dp", 10f).coerceIn(4f, 22f)
             val savedMarginDp = prefs.getFloat("chat_bubble_margin_dp", 8f).coerceIn(0f, 24f)
 
+            val defaultBackend = if (hw.vulkanSupported) "Vulkan GPU" else "XNNPACK CPU"
+            coordinator.setBaselineBackend(defaultBackend)
+
             _uiState.update {
                 it.copy(
                     hardwareTelemetry = hw,
-                    activeBackend = if (hw.vulkanSupported) "Vulkan GPU" else "XNNPACK CPU",
+                    activeBackend = if (coordinator.isTraining.value) coordinator.activeBackend.value else defaultBackend,
                     hasPublicStorageAccess = workspaceManager.hasPublicStoragePermission(),
                     workspaceRootPath = workspaceManager.getWorkspaceRoot().absolutePath,
                     projectsList = projects,
                     customProviders = providers,
                     activeProviderId = activeProv,
                     activeGeminiModel = activeGemini,
+                    builtInGeminiApiKeys = geminiKeys,
                     fetchedModelsByProvider = initialCatalog,
                     chatFontSizeSp = savedFontSp,
                     chatBubblePaddingDp = savedPaddingDp,
@@ -462,13 +594,19 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         workspaceManager.ensureProjectSubfolders(project.dir)
         prefs.edit().putString("last_active_project", project.name).apply()
 
-        // Completely reset native runtime state & cancel any previous project AI/generation tasks
-        agentJob?.cancel()
-        agentJob = null
+        // Completely reset native runtime state if not actively running background training/agent
         generationJob?.cancel()
         generationJob = null
-        loadedNativeModelPath = null
-        ExecuTorchNativeEngine.reset()
+        val backgroundBusy = coordinator.isTraining.value || coordinator.isAgentRunning.value
+        val switchingProject = _uiState.value.activeProject?.name != null &&
+            _uiState.value.activeProject?.name != project.name
+        if (switchingProject || !backgroundBusy) {
+            if (switchingProject) {
+                coordinator.stopAllBackgroundTasks()
+            }
+            loadedNativeModelPath = null
+            ExecuTorchNativeEngine.reset()
+        }
 
         val sessions = chatRepository.switchProjectDb(project)
         val firstSessionId = sessions.firstOrNull()?.id
@@ -611,9 +749,17 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 generationMaxChars = resolvedConfig.maxTokens,
                 isGeneratingText = false,
                 generatedCharsCount = 0,
-                isTraining = false,
-                epochMetrics = emptyList(),
-                validationSummary = null,
+                isTraining = coordinator.isTraining.value,
+                epochMetrics = if (coordinator.isTraining.value || coordinator.isAgentRunning.value) {
+                    coordinator.epochMetrics.value
+                } else {
+                    emptyList()
+                },
+                validationSummary = if (coordinator.isTraining.value || coordinator.isAgentRunning.value) {
+                    coordinator.validationSummary.value
+                } else {
+                    null
+                },
                 inferenceOutput = null,
                 batchResults = emptyList(),
                 pickedImagePreviewPath = null,
@@ -624,9 +770,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 chatMessages = initialMessagesPage?.messages ?: emptyList(),
                 hasMoreChatMessages = initialMessagesPage?.hasMoreOlder ?: false,
                 isLoadingOlderMessages = false,
-                isAgentRunning = false,
-                agentStatusText = null,
-                chatError = null,
+                isAgentRunning = coordinator.isAgentRunning.value,
+                agentStatusText = coordinator.agentStatusText.value,
+                chatError = coordinator.chatError.value,
                 currentTab = if (targetFile != null) AppTab.WORKSPACE else state.currentTab,
                 inspectorSheet = InspectorSheetType.NONE,
                 isFileSliderOpen = if (targetFile != null) false else state.isFileSliderOpen,
@@ -1736,110 +1882,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 isGeneratingText = false,
-                isTraining = true,
-                epochMetrics = emptyList(),
                 validationSummary = null,
-                notificationMessage = "Training started in ${project.name}: ${model.name} on ${dataset.displayName}"
+                notificationMessage = "Background training started: ${model.name} on ${dataset.displayName}"
             )
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val meta = loadNativeModelTracked(model)
-            if (!meta.isTrainable) {
-                _uiState.update {
-                    it.copy(
-                        isTraining = false,
-                        inspectedBinaryMetadata = meta,
-                        notificationMessage = "'${model.name}' is an inference-only FlatBuffer .pte. Select or export an ET12 trainable model."
-                    )
-                }
-                return@launch
-            }
-
-            val (resolvedDatasetFile, discoveredLabels) = resolveModalityDatasetCsv(project, dataset, meta)
-            if (resolvedDatasetFile == null) {
-                _uiState.update {
-                    it.copy(
-                        isTraining = false,
-                        inspectedBinaryMetadata = meta,
-                        notificationMessage = "No valid samples decoded from ${dataset.displayName}"
-                    )
-                }
-                return@launch
-            }
-
-            if (discoveredLabels.isNotEmpty()) {
-                _uiState.update { state ->
-                    if (state.activeConfig.classLabels.isEmpty()) {
-                        state.copy(activeConfig = state.activeConfig.copy(classLabels = discoveredLabels))
-                    } else state
-                }
-            }
-
-            val metricsList = mutableListOf<EpochMetric>()
-            val callback = EpochProgressCallback { epoch, loss, accuracy, samplesPerSec, backend ->
-                val metric = EpochMetric(epoch, loss, accuracy, samplesPerSec, backend)
-                metricsList.add(metric)
-                _uiState.update { state ->
-                    state.copy(
-                        epochMetrics = metricsList.toList(),
-                        activeBackend = backend
-                    )
-                }
-            }
-
-            val ok = ExecuTorchNativeEngine.train(
-                datasetPath = resolvedDatasetFile.absolutePath,
-                epochs = _uiState.value.epochs,
-                learningRate = _uiState.value.learningRate,
-                batchSize = _uiState.value.batchSize,
-                backend = _uiState.value.preferredBackend,
-                callback = callback
-            )
-
-            var persisted = false
-            var updatedModel = model
-            if (ok && model.file.exists()) {
-                persisted = ExecuTorchNativeEngine.saveModelCheckpoint(model.file.absolutePath)
-                if (persisted) {
-                    updatedModel = model.copy(
-                        sizeBytes = model.file.length(),
-                        lastModified = model.file.lastModified()
-                    )
-                }
-            }
-
-            val refreshedMeta = loadNativeModelTracked(model)
-            refreshModelAndDatasetLists()
-            refreshCrossProjectIndex()
-
-            _uiState.update { state ->
-                state.copy(
-                    isTraining = false,
-                    selectedTrainingModel = updatedModel,
-                    selectedInferenceModel = if (state.selectedInferenceModel?.file?.absolutePath == model.file.absolutePath) {
-                        updatedModel
-                    } else {
-                        state.selectedInferenceModel
-                    },
-                    inspectedBinaryMetadata = refreshedMeta,
-                    manualInputs = resizedManualInputs(state.manualInputs, refreshedMeta.inputDim, state.activeConfig),
-                    notificationMessage = when {
-                        ok && persisted -> "Trained & saved weights to ${model.name}!"
-                        ok -> "Training completed in ${project.name}!"
-                        else -> "Training failed: dataset incompatible with ${meta.inputDim}+1 tensor shape"
-                    }
-                )
-            }
-
-            if (ok && _uiState.value.activeConfig.isGenerativeCapable(refreshedMeta)) {
-                previewNextCharForSeed()
-            }
-        }
+        coordinator.startTraining(
+            project = project,
+            model = model,
+            dataset = dataset,
+            config = _uiState.value.activeConfig,
+            epochs = _uiState.value.epochs,
+            learningRate = _uiState.value.learningRate,
+            batchSize = _uiState.value.batchSize,
+            preferredBackend = _uiState.value.preferredBackend
+        )
     }
 
     fun stopTraining() {
-        ExecuTorchNativeEngine.cancelTraining()
+        coordinator.stopTraining()
         _uiState.update {
             it.copy(
                 isTraining = false,
@@ -2534,121 +2595,48 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val project = _uiState.value.activeProject ?: return
 
         lastSubmittedPrompt = prompt
-        agentJob?.cancel()
-        agentJob = viewModelScope.launch(Dispatchers.IO) {
-            var sessionId = _uiState.value.activeChatSessionId
-            if (sessionId == null) {
-                val created = chatRepository.createSession("${project.name} Session 1")
-                sessionId = created.id
-            }
-            val isFirstMessage = _uiState.value.chatMessages.isEmpty()
-            val userMsg = chatRepository.appendMessage(
-                sessionId = sessionId,
-                role = "user",
-                content = prompt,
-                autoTitleFromPrompt = if (isFirstMessage) prompt else null
-            )
+        val stateSnapshot = _uiState.value
+        val selectedFileRel = stateSnapshot.selectedFile?.let { wf ->
+            val rootPrefix = project.dir.canonicalPath.trimEnd('/') + "/"
+            wf.file.canonicalPath.removePrefix(rootPrefix)
+        }
 
-            val updatedSessionsAfterUser = chatRepository.listSessions()
-            _uiState.update { state ->
-                state.copy(
-                    activeChatSessionId = sessionId,
-                    chatSessions = updatedSessionsAfterUser,
-                    chatMessages = state.chatMessages + userMsg,
-                    isAgentRunning = true,
-                    agentStatusText = "Inspecting project manifest...",
-                    chatError = null
-                )
-            }
+        coordinator.startAgentRun(
+            project = project,
+            requestedSessionId = stateSnapshot.activeChatSessionId,
+            isFirstMessage = stateSnapshot.chatMessages.isEmpty(),
+            activeOpenRelativePath = selectedFileRel,
+            historySnapshot = stateSnapshot.chatMessages,
+            prompt = prompt,
+            activeProviderId = stateSnapshot.activeProviderId,
+            preferredBackend = stateSnapshot.preferredBackend,
+            cachedModelsByProvider = stateSnapshot.fetchedModelsByProvider
+        )
+    }
 
-            try {
-                val selectedFileRel = _uiState.value.selectedFile?.let { wf ->
-                    val rootPrefix = project.dir.canonicalPath.trimEnd('/') + "/"
-                    wf.file.canonicalPath.removePrefix(rootPrefix)
-                }
+    fun stopAgent() {
+        coordinator.stopAgent()
+        _uiState.update {
+            it.copy(notificationMessage = "AI agent stopped")
+        }
+    }
 
-                val result = aiAgent.runAgentTurn(
-                    project = project,
-                    activeOpenRelativePath = selectedFileRel,
-                    history = _uiState.value.chatMessages.dropLast(1),
-                    userPrompt = prompt,
-                    activeProviderId = _uiState.value.activeProviderId
-                ) { status ->
-                    _uiState.update { it.copy(agentStatusText = status) }
-                }
+    fun clearAgentTodos() {
+        viewModelScope.launch(Dispatchers.IO) {
+            chatRepository.clearTodos()
+        }
+    }
 
-                val assistantMsg = chatRepository.appendMessage(
-                    sessionId = sessionId,
-                    role = "assistant",
-                    content = result.reply,
-                    referencedFiles = result.referencedFiles,
-                    actionType = result.actionType,
-                    targetPath = result.targetPath,
-                    payloadContent = result.payloadContent,
-                    actionApplied = result.actionApplied,
-                    providerLabel = result.providerLabel
-                )
-                val updatedSessions = chatRepository.listSessions()
-                val refreshedProviders = aiProviderStore.listProviders()
-
-                _uiState.update { state ->
-                    state.copy(
-                        chatSessions = updatedSessions,
-                        chatMessages = state.chatMessages + assistantMsg,
-                        isAgentRunning = false,
-                        agentStatusText = null,
-                        customProviders = refreshedProviders
-                    )
-                }
-
-                if (result.actionApplied) {
-                    refreshWorkspaceFiles()
-                    val selected = _uiState.value.selectedFile
-                    if (selected != null && !selected.isBinary) {
-                        val rootPrefix = project.dir.canonicalPath.trimEnd('/') + "/"
-                        val openRel = selected.file.canonicalPath.removePrefix(rootPrefix)
-                        if (openRel == result.targetPath && selected.file.exists()) {
-                            val newBody = workspaceManager.readFile(selected)
-                            _uiState.update {
-                                it.copy(
-                                    editorText = newBody,
-                                    isDirty = false,
-                                    notificationMessage = "AI updated ${selected.name}"
-                                )
-                            }
-                        } else {
-                            _uiState.update {
-                                it.copy(notificationMessage = "AI saved ${result.targetPath ?: "file"} in ${project.name}")
-                            }
-                        }
-                    }
-                }
-            } catch (e: TimeoutCancellationException) {
-                Log.e("ExecuLabViewModel", "AI agent request timed out", e)
-                _uiState.update {
-                    it.copy(
-                        isAgentRunning = false,
-                        agentStatusText = null,
-                        chatError = "AI request timed out. Check network connection or retry."
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("ExecuLabViewModel", "AI agent request failed", e)
-                _uiState.update {
-                    it.copy(
-                        isAgentRunning = false,
-                        agentStatusText = null,
-                        chatError = e.localizedMessage ?: "AI request failed."
-                    )
-                }
-            }
+    fun clearExperimentLedger() {
+        viewModelScope.launch(Dispatchers.IO) {
+            chatRepository.clearLedger()
+            _uiState.update { it.copy(notificationMessage = "Cleared experiment ledger") }
         }
     }
 
     fun retryLastAiPrompt() {
         val last = lastSubmittedPrompt ?: return
+        coordinator.clearChatError()
         sendAiPrompt(last)
     }
 
@@ -2713,6 +2701,41 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 activeProviderId = providerId,
                 chatError = null,
                 modelFetchError = null
+            )
+        }
+    }
+
+    fun saveBuiltInGeminiApiKeys(keys: List<String>, preferredModel: String? = null) {
+        val savedKeys = aiProviderStore.setGeminiApiKeys(keys)
+        aiProviderStore.setActiveProviderId(AiProviderStore.FIREBASE_GEMINI_ID)
+        val currentModel = _uiState.value.activeGeminiModel
+        val targetModel = when {
+            !preferredModel.isNullOrBlank() -> preferredModel.trim()
+            savedKeys.isNotEmpty() && currentModel in AiProviderStore.FIREBASE_PREVIEW_GEMINI_MODELS ->
+                AiProviderStore.DEFAULT_GEMINI_API_KEY_MODEL
+            savedKeys.isEmpty() && currentModel !in AiProviderStore.FIREBASE_PREVIEW_GEMINI_MODELS ->
+                AiProviderStore.DEFAULT_GEMINI_MODEL
+            else -> currentModel
+        }
+        aiProviderStore.setActiveGeminiModel(targetModel)
+        _uiState.update { state ->
+            val updatedCatalog = state.fetchedModelsByProvider + (
+                AiProviderStore.FIREBASE_GEMINI_ID to sortProviderModelsFreeFirst(
+                    AiProviderStore.supportedGeminiModels(hasApiKeys = savedKeys.isNotEmpty())
+                )
+            )
+            state.copy(
+                builtInGeminiApiKeys = savedKeys,
+                activeProviderId = AiProviderStore.FIREBASE_GEMINI_ID,
+                activeGeminiModel = targetModel,
+                fetchedModelsByProvider = updatedCatalog,
+                chatError = null,
+                modelFetchError = null,
+                notificationMessage = if (savedKeys.isNotEmpty()) {
+                    "Activated Gemini API with ${savedKeys.size} round-robin key(s) • model=$targetModel"
+                } else {
+                    "Cleared Gemini API keys • using Firebase AI Logic ($targetModel)"
+                }
             )
         }
     }
@@ -3062,10 +3085,6 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
-        agentJob?.cancel()
         generationJob?.cancel()
-        CoroutineScope(Dispatchers.IO).launch {
-            chatRepository.closeCurrent()
-        }
     }
 }

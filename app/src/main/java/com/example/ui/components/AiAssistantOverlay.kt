@@ -44,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
@@ -58,7 +59,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -98,7 +101,9 @@ import com.example.ai.AiWireFormat
 import com.example.ai.CustomAiProviderConfig
 import com.example.ai.ProviderModelOption
 import com.example.ai.sortProviderModelsFreeFirst
+import com.example.ai.db.AgentTodoEntity
 import com.example.ai.db.ChatMessageEntity
+import com.example.ai.db.ExperimentLedgerEntity
 import com.example.ui.ExecuLabUiState
 import com.example.ui.theme.AmberXNNPACK
 import com.example.ui.theme.CrimsonAlert
@@ -123,6 +128,9 @@ fun AiAssistantOverlay(
     uiState: ExecuLabUiState,
     onDismiss: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onStopAgent: () -> Unit,
+    onClearTodos: () -> Unit,
+    onClearLedger: () -> Unit,
     onRetryLastPrompt: () -> Unit,
     onSelectSession: (String) -> Unit,
     onCreateSession: () -> Unit,
@@ -131,6 +139,7 @@ fun AiAssistantOverlay(
     onOpenReferencedFile: (String) -> Unit,
     onSaveSnippetToProject: (String?, String) -> Unit,
     onSelectProvider: (String) -> Unit,
+    onSaveGeminiApiKeys: (List<String>, String?) -> Unit,
     onSaveCustomProvider: (CustomAiProviderConfig) -> Unit,
     onDeleteCustomProvider: (String) -> Unit,
     onFetchModels: () -> Unit,
@@ -173,7 +182,10 @@ fun AiAssistantOverlay(
             var promptDraft by remember { mutableStateOf("") }
             var showProviderSetup by remember { mutableStateOf(false) }
             var showChatSettings by remember { mutableStateOf(false) }
+            var showLedgerPanel by remember { mutableStateOf(false) }
+            var showTodosExpanded by remember { mutableStateOf(true) }
             var editingProvider by remember { mutableStateOf<CustomAiProviderConfig?>(null) }
+            var editingGeminiKeys by remember { mutableStateOf(false) }
             var showModelPicker by remember { mutableStateOf(false) }
             var modelSearchQuery by remember { mutableStateOf("") }
 
@@ -203,10 +215,12 @@ fun AiAssistantOverlay(
             }
 
             val activeCustomProvider = uiState.customProviders.find { it.id == uiState.activeProviderId }
-            val activeProviderBadge = if (activeCustomProvider != null) {
-                "${activeCustomProvider.name} • ${activeCustomProvider.apiKeys.size} keys (RR)"
-            } else {
-                "Gemini 4 (Firebase)"
+            val activeProviderBadge = when {
+                activeCustomProvider != null ->
+                    "${activeCustomProvider.name} • ${activeCustomProvider.apiKeys.size} keys (RR)"
+                uiState.builtInGeminiApiKeys.isNotEmpty() ->
+                    "Gemini • ${uiState.builtInGeminiApiKeys.size} key(s) (RR)"
+                else -> "Gemini 4 (Firebase)"
             }
 
             Column(
@@ -359,16 +373,31 @@ fun AiAssistantOverlay(
                     }
                 }
 
-                // Provider Setup Panel (built-in Firebase Gemini + Custom Providers with Round-Robin Keys)
+                // Provider Setup Panel (built-in Gemini + Custom Providers with Round-Robin Keys)
                 if (showProviderSetup) {
                     ProviderConfigPanel(
                         activeProviderId = uiState.activeProviderId,
+                        geminiApiKeys = uiState.builtInGeminiApiKeys,
+                        activeGeminiModel = uiState.activeGeminiModel,
+                        editingGeminiKeys = editingGeminiKeys,
+                        onEditGeminiKeys = { open ->
+                            editingGeminiKeys = open
+                            if (open) editingProvider = null
+                        },
+                        onSaveGeminiKeys = { keys, model ->
+                            onSaveGeminiApiKeys(keys, model)
+                            editingGeminiKeys = false
+                        },
                         providers = uiState.customProviders,
                         editingProvider = editingProvider,
-                        onEditProvider = { editingProvider = it },
+                        onEditProvider = { cfg ->
+                            editingProvider = cfg
+                            if (cfg != null) editingGeminiKeys = false
+                        },
                         onSelectProvider = { id ->
                             onSelectProvider(id)
                             editingProvider = null
+                            editingGeminiKeys = false
                         },
                         onSaveProvider = { cfg ->
                             onSaveCustomProvider(cfg)
@@ -406,6 +435,34 @@ fun AiAssistantOverlay(
                             Icon(Icons.Default.Add, contentDescription = null, tint = EmeraldValid, modifier = Modifier.size(13.dp))
                             Spacer(modifier = Modifier.width(3.dp))
                             Text("New Chat", style = MaterialTheme.typography.labelSmall, color = EmeraldValid)
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (showLedgerPanel) CyanVulkan.copy(alpha = 0.18f) else ObsidianElevated)
+                                .border(
+                                    1.dp,
+                                    if (showLedgerPanel) CyanVulkan else ObsidianBorder,
+                                    RoundedCornerShape(7.dp)
+                                )
+                                .clickable { showLedgerPanel = !showLedgerPanel }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("ledger_toggle_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Science,
+                                contentDescription = "Toggle Experiment Ledger",
+                                tint = CyanVulkan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Ledger (${uiState.experimentLedger.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (showLedgerPanel) CyanVulkan else TextPrimary
+                            )
                         }
 
                         uiState.chatSessions.forEach { session ->
@@ -454,6 +511,25 @@ fun AiAssistantOverlay(
                             bubbleMarginDp = uiState.chatBubbleMarginDp,
                             onUpdate = onUpdateChatSettings,
                             onClose = { showChatSettings = false }
+                        )
+                    }
+
+                    // Collapsible Experiment Ledger Panel (from SQLite experiment_ledger table)
+                    AnimatedVisibility(visible = showLedgerPanel) {
+                        ExperimentLedgerPanel(
+                            entries = uiState.experimentLedger,
+                            onClearLedger = onClearLedger,
+                            onClose = { showLedgerPanel = false }
+                        )
+                    }
+
+                    // Persistent Active Todos Card (from SQLite agent_todos table)
+                    if (uiState.agentTodos.isNotEmpty()) {
+                        ActiveTodosCard(
+                            todos = uiState.agentTodos,
+                            expanded = showTodosExpanded,
+                            onToggleExpand = { showTodosExpanded = !showTodosExpanded },
+                            onClearTodos = onClearTodos
                         )
                     }
 
@@ -544,19 +620,50 @@ fun AiAssistantOverlay(
                                         .background(ObsidianElevated)
                                         .border(1.dp, PurpleTorch.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
                                         .padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = PurpleTorch
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = PurpleTorch
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = uiState.agentStatusText ?: "Agent working...",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = TextPrimary
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = uiState.agentStatusText ?: "Agent working...",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = TextPrimary
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(CrimsonAlert.copy(alpha = 0.16f))
+                                            .border(1.dp, CrimsonAlert.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+                                            .clickable { onStopAgent() }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                                            .testTag("stop_agent_banner_button"),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Stop,
+                                            contentDescription = "Stop Autonomous Agent",
+                                            tint = CrimsonAlert,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Stop",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CrimsonAlert,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -982,25 +1089,44 @@ fun AiAssistantOverlay(
                         )
 
                         val canSend = promptDraft.isNotBlank() && !uiState.isAgentRunning
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (canSend) PurpleTorch else ObsidianSubtle)
-                                .clickable(enabled = canSend) {
-                                    val sending = promptDraft.trim()
-                                    promptDraft = ""
-                                    onSendPrompt(sending)
-                                }
-                                .testTag("send_ai_prompt_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send Prompt",
-                                tint = if (canSend) ObsidianVoid else TextMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        if (uiState.isAgentRunning) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CrimsonAlert)
+                                    .clickable { onStopAgent() }
+                                    .testTag("stop_agent_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = "Stop Agent",
+                                    tint = ObsidianVoid,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (canSend) PurpleTorch else ObsidianSubtle)
+                                    .clickable(enabled = canSend) {
+                                        val sending = promptDraft.trim()
+                                        promptDraft = ""
+                                        onSendPrompt(sending)
+                                    }
+                                    .testTag("send_ai_prompt_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Send Prompt",
+                                    tint = if (canSend) ObsidianVoid else TextMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1338,8 +1464,13 @@ private fun ChatMessageBubble(
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Default.CheckCircle, contentDescription = null, tint = EmeraldValid, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(6.dp))
+                        val actionLabel = when (msg.actionType) {
+                            "SAVE_REPORT" -> "Saved Report: ${msg.targetPath}"
+                            "APPEND_FILE" -> "Appended to ${msg.targetPath}"
+                            else -> "Saved ${msg.targetPath}"
+                        }
                         Text(
-                            text = if (msg.actionType == "APPEND_FILE") "Appended to ${msg.targetPath}" else "Saved ${msg.targetPath}",
+                            text = actionLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = EmeraldValid,
                             fontFamily = FontFamily.Monospace
@@ -1433,6 +1564,11 @@ private fun ChatMessageBubble(
 @Composable
 private fun ProviderConfigPanel(
     activeProviderId: String,
+    geminiApiKeys: List<String>,
+    activeGeminiModel: String,
+    editingGeminiKeys: Boolean,
+    onEditGeminiKeys: (Boolean) -> Unit,
+    onSaveGeminiKeys: (List<String>, String?) -> Unit,
     providers: List<CustomAiProviderConfig>,
     editingProvider: CustomAiProviderConfig?,
     onEditProvider: (CustomAiProviderConfig?) -> Unit,
@@ -1488,8 +1624,9 @@ private fun ProviderConfigPanel(
             }
         }
 
-        // Built-in Firebase Gemini card
+        // Built-in Gemini card (Supports Direct Gemini API key(s) + Firebase AI Logic fallback)
         val isGeminiActive = activeProviderId == AiProviderStore.FIREBASE_GEMINI_ID
+        val hasGeminiKeys = geminiApiKeys.isNotEmpty()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1497,25 +1634,104 @@ private fun ProviderConfigPanel(
                 .background(if (isGeminiActive) PurpleTorch.copy(alpha = 0.14f) else ObsidianElevated)
                 .border(1.dp, if (isGeminiActive) PurpleTorch else ObsidianBorder, RoundedCornerShape(10.dp))
                 .clickable { onSelectProvider(AiProviderStore.FIREBASE_GEMINI_ID) }
-                .padding(10.dp),
+                .padding(10.dp)
+                .testTag("built_in_gemini_card"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Gemini",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "BUILT-IN",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PurpleTorch,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(PurpleTorch.copy(alpha = 0.16f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                }
                 Text(
-                    "Gemini (Built-in Firebase AI Logic)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TextPrimary
-                )
-                Text(
-                    "gemini-4-hydrogen -> gemini-3.5-flash-lite failover • No API key needed",
+                    text = "model=$activeGeminiModel • ${if (hasGeminiKeys) "Direct Gemini API + Firebase fallback" else "Firebase AI Logic"}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary
+                    color = TextSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (hasGeminiKeys) {
+                        "${geminiApiKeys.size} Gemini API key(s) (Round-Robin) • Ready on standalone phone"
+                    } else {
+                        "No API key added yet • Tap Edit to add Gemini API key for phone install"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (hasGeminiKeys) EmeraldValid else AmberXNNPACK,
+                    fontSize = 10.sp
                 )
             }
-            if (isGeminiActive) {
-                Icon(Icons.Default.CheckCircle, contentDescription = "Active", tint = PurpleTorch, modifier = Modifier.size(18.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isGeminiActive) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Active Gemini Provider",
+                        tint = PurpleTorch,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .size(16.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { onEditGeminiKeys(!editingGeminiKeys) },
+                    modifier = Modifier
+                        .size(32.dp)
+                        .testTag("edit_gemini_keys_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Key,
+                        contentDescription = "Configure Gemini API Key",
+                        tint = if (hasGeminiKeys) EmeraldValid else CyanVulkan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                if (hasGeminiKeys) {
+                    IconButton(
+                        onClick = { onSaveGeminiKeys(emptyList(), null) },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("reset_gemini_keys_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Clear Gemini API Keys",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
+        }
+
+        // Built-in Gemini API Key Editor Form (right below Built-in Gemini card)
+        if (editingGeminiKeys && editingProvider == null) {
+            BuiltInGeminiKeyEditorForm(
+                initialKeys = geminiApiKeys,
+                initialModel = if (activeGeminiModel in AiProviderStore.FIREBASE_PREVIEW_GEMINI_MODELS && geminiApiKeys.isEmpty()) {
+                    AiProviderStore.DEFAULT_GEMINI_API_KEY_MODEL
+                } else {
+                    activeGeminiModel
+                },
+                onSave = onSaveGeminiKeys,
+                onCancel = { onEditGeminiKeys(false) }
+            )
         }
 
         // Configured Custom & Built-in Providers
@@ -1620,6 +1836,148 @@ private fun ProviderConfigPanel(
                 onSave = onSaveProvider,
                 onCancel = { onEditProvider(null) }
             )
+        }
+    }
+}
+
+@Composable
+private fun BuiltInGeminiKeyEditorForm(
+    initialKeys: List<String>,
+    initialModel: String,
+    onSave: (List<String>, String?) -> Unit,
+    onCancel: () -> Unit
+) {
+    var keysText by remember(initialKeys) { mutableStateOf(initialKeys.joinToString("\n")) }
+    var modelName by remember(initialModel) { mutableStateOf(initialModel) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = PurpleTorch,
+        unfocusedBorderColor = ObsidianBorder,
+        focusedContainerColor = ObsidianVoid,
+        unfocusedContainerColor = ObsidianVoid,
+        focusedTextColor = TextPrimary,
+        unfocusedTextColor = TextPrimary
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(ObsidianElevated)
+            .border(1.dp, PurpleTorch.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+            .padding(12.dp)
+            .testTag("gemini_key_editor_form"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Configure Built-in Gemini API Key(s)",
+            style = MaterialTheme.typography.labelLarge,
+            color = PurpleTorch
+        )
+        Text(
+            text = "Keys are stored locally on your device and rotated round-robin against Google's Gemini API (generativelanguage.googleapis.com) so Gemini works standalone on your phone.",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AiProviderStore.directGeminiApiModels().forEach { opt ->
+                val selected = modelName.equals(opt.id, ignoreCase = true)
+                Text(
+                    text = opt.id,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) ObsidianVoid else CyanVulkan,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) CyanVulkan else ObsidianVoid)
+                        .border(1.dp, CyanVulkan.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .clickable { modelName = opt.id }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = modelName,
+            onValueChange = { modelName = it },
+            label = { Text("Gemini Model ID") },
+            singleLine = true,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("gemini_model_id_input")
+        )
+
+        OutlinedTextField(
+            value = keysText,
+            onValueChange = { keysText = it },
+            label = { Text("Gemini API Key(s) (Round-Robin)") },
+            placeholder = {
+                Text(
+                    "AIza... (one key per line or comma-separated)",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            minLines = 2,
+            maxLines = 5,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("gemini_api_keys_input")
+        )
+
+        val parsedKeys = keysText.split('\n', ',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (parsedKeys.isNotEmpty()) {
+                    "${parsedKeys.size} key(s) queued for round-robin"
+                } else {
+                    "Leave empty to use Firebase AI Logic"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (parsedKeys.isNotEmpty()) EmeraldValid else AmberXNNPACK
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (initialKeys.isNotEmpty()) {
+                    TextButton(
+                        onClick = { onSave(emptyList(), null) },
+                        modifier = Modifier.testTag("clear_gemini_keys_button")
+                    ) {
+                        Text("Clear", color = CrimsonAlert)
+                    }
+                }
+                TextButton(onClick = onCancel) {
+                    Text("Cancel", color = TextSecondary)
+                }
+                Button(
+                    onClick = {
+                        onSave(
+                            parsedKeys,
+                            modelName.trim().ifBlank { null }
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldValid, contentColor = ObsidianVoid),
+                    modifier = Modifier.testTag("save_gemini_keys_button")
+                ) {
+                    Text("Save & Activate")
+                }
+            }
         }
     }
 }
@@ -1870,3 +2228,270 @@ private fun CustomProviderEditorForm(
         }
     }
 }
+
+@Composable
+private fun ActiveTodosCard(
+    todos: List<AgentTodoEntity>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onClearTodos: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ObsidianElevated)
+            .border(0.5.dp, PurpleTorch.copy(alpha = 0.45f))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("active_todos_card"),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onToggleExpand() }
+                    .testTag("toggle_todos_expand_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Checklist,
+                    contentDescription = "Active Tasks",
+                    tint = PurpleTorch,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Active Tasks (${todos.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PurpleTorch,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse Tasks" else "Expand Tasks",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            Text(
+                text = "Clear",
+                style = MaterialTheme.typography.labelSmall,
+                color = CrimsonAlert,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(CrimsonAlert.copy(alpha = 0.14f))
+                    .clickable { onClearTodos() }
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                    .testTag("clear_todos_button")
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 120.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                todos.forEach { todo ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(ObsidianVoid)
+                            .border(0.5.dp, ObsidianBorder, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "[#${todo.id}]",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanVulkan,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = todo.taskText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExperimentLedgerPanel(
+    entries: List<ExperimentLedgerEntity>,
+    onClearLedger: () -> Unit,
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ObsidianElevated)
+            .border(0.5.dp, CyanVulkan.copy(alpha = 0.45f))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("experiment_ledger_panel"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Science,
+                    contentDescription = "Experiment Ledger",
+                    tint = CyanVulkan,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Experiment Ledger (${entries.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = CyanVulkan,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (entries.isNotEmpty()) {
+                    Text(
+                        text = "Clear",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CrimsonAlert,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(CrimsonAlert.copy(alpha = 0.14f))
+                            .clickable { onClearLedger() }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .testTag("clear_ledger_button")
+                    )
+                }
+                Text(
+                    text = "Done",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanVulkan,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { onClose() }
+                        .padding(horizontal = 4.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        if (entries.isEmpty()) {
+            Text(
+                text = "No experiment runs recorded yet. Autonomous training trials are logged here to prevent duplicate configs.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                items(
+                    items = entries,
+                    key = { it.id }
+                ) { entry ->
+                    val statusColor = when (entry.status.uppercase(Locale.US)) {
+                        "BEST" -> EmeraldValid
+                        "FAILED" -> CrimsonAlert
+                        else -> CyanVulkan
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ObsidianVoid)
+                            .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = entry.status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ObsidianVoid,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(statusColor)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "[${entry.inputDim}->${entry.hiddenDim}->${entry.outputDim}] • ${entry.taskType}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "ep=${entry.epochs} lr=${entry.learningRate} bs=${entry.batchSize}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp
+                            )
+                        }
+                        val trainAccPct = String.format(Locale.US, "%.1f%%", entry.finalTrainAccuracy * 100f)
+                        val trainLossStr = String.format(Locale.US, "%.4f", entry.finalTrainLoss)
+                        val valText = entry.valAccuracy?.let { va ->
+                            val vl = entry.valLoss?.let { String.format(Locale.US, "%.4f", it) } ?: "-"
+                            " • valAcc=${String.format(Locale.US, "%.1f%%", va * 100f)} valLoss=$vl"
+                        } ?: ""
+                        val latText = entry.avgLatencyMs?.let { String.format(Locale.US, " • %.2fms", it) } ?: ""
+                        Text(
+                            text = "trainAcc=$trainAccPct loss=$trainLossStr$valText$latText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                        if (entry.notes.isNotBlank()) {
+                            Text(
+                                text = entry.notes,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                                fontSize = 10.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

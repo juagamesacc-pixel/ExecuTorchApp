@@ -1,37 +1,33 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
+import com.example.ai.db.AgentTodoEntity
 import com.example.ai.db.ChatMessageEntity
+import com.example.ai.db.ExperimentLedgerEntity
+import com.example.ai.db.ProjectChatRepository
 import com.example.engine.ExecuTorchNativeEngine
+import com.example.engine.PipelineConfig
+import com.example.python.PythonExportBridge
+import com.example.ui.EpochMetric
+import com.example.ui.ValidationSummary
+import com.example.workspace.WorkspaceFile
 import com.example.workspace.WorkspaceFolder
 import com.example.workspace.WorkspaceManager
 import com.example.workspace.WorkspaceProject
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class AgentExecutionResult(
@@ -41,322 +37,699 @@ data class AgentExecutionResult(
     val targetPath: String?,
     val payloadContent: String?,
     val actionApplied: Boolean,
-    val providerLabel: String
+    val providerLabel: String,
+    val savedReportPath: String? = null,
+    val filesMutated: Boolean = false
 )
 
 private data class ParsedAgentDecision(
     val action: String,
     val thought: String,
+    val setTodos: List<String>,
+    val completedTodoIds: List<Long>,
     val pathsToRead: List<String>,
     val targetPath: String?,
     val fileContent: String?,
+    val trainParams: AgentTrainParams?,
     val reply: String
 )
 
 class ExecuLabAiAgent(
+    private val appContext: Context,
     private val workspaceManager: WorkspaceManager,
-    private val providerStore: AiProviderStore
+    private val exportBridge: PythonExportBridge,
+    private val providerStore: AiProviderStore,
+    private val chatRepository: ProjectChatRepository
 ) {
     companion object {
         private const val TAG = "ExecuLabAiAgent"
-        private const val MAX_AGENT_STEPS = 4
-        private const val PRIMARY_TIMEOUT_MS = 25_000L
-        private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-            "unavailable",
-            "overloaded",
-            "high demand",
-            "resource exhausted",
-            "resource_exhausted",
-            "quota",
-            "rate limit",
-            "too many requests",
-            "deadline exceeded"
-        )
+        private const val MAX_AGENT_STEPS = 18
+        private const val MAX_RECENT_OBSERVATIONS = 3
     }
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(55, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
             .build()
+    }
+
+    private val tools by lazy {
+        AgentToolsExecutor(
+            appContext = appContext,
+            workspaceManager = workspaceManager,
+            exportBridge = exportBridge,
+            chatRepository = chatRepository
+        )
+    }
+
+    private val trainParamsSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "config_path" to Schema.string(description = "Relative config path (e.g. configs/pipeline_config.json)", nullable = true),
+                "model_path" to Schema.string(description = "Relative model path (e.g. models/tuned_model.pte)", nullable = true),
+                "train_dataset" to Schema.string(description = "Train dataset filename or folder name", nullable = true),
+                "val_dataset" to Schema.string(description = "Validation dataset filename or folder name", nullable = true),
+                "epochs" to Schema.integer(description = "Number of SGD epochs (1..500)", nullable = true),
+                "learning_rate" to Schema.double(description = "Learning rate (e.g. 0.03)", nullable = true),
+                "batch_size" to Schema.integer(description = "Batch size (e.g. 16)", nullable = true),
+                "hidden_dim" to Schema.integer(description = "Hidden layer width (2..512)", nullable = true),
+                "notes" to Schema.string(description = "Hypothesis or notes recorded in experiment ledger", nullable = true)
+            ),
+            optionalProperties = listOf(
+                "config_path", "model_path", "train_dataset", "val_dataset",
+                "epochs", "learning_rate", "batch_size", "hidden_dim", "notes"
+            )
+        )
     }
 
     private val agentStepSchema by lazy {
         Schema.obj(
             properties = mapOf(
                 "action" to Schema.enumeration(
-                    values = listOf("READ_FILES", "WRITE_FILE", "APPEND_FILE", "CODE_SNIPPET", "FINAL_REPLY"),
-                    description = "Next agent action to perform inside the active project."
+                    values = listOf(
+                        "READ_FILES",
+                        "WRITE_FILE",
+                        "APPEND_FILE",
+                        "RUN_PYTHON_SCRIPT",
+                        "SYNC_AND_BUILD_MODEL",
+                        "TRAIN_AND_EVALUATE",
+                        "COMPLETE_TODO",
+                        "SAVE_REPORT",
+                        "CODE_SNIPPET",
+                        "FINAL_REPLY"
+                    ),
+                    description = "Next autonomous action to execute inside the active project."
                 ),
                 "thought" to Schema.string(
-                    description = "Brief reasoning noting which minimal files are needed and why."
+                    description = "Brief reasoning about next step, avoiding already-tested ledger configs."
+                ),
+                "set_todos" to Schema.array(
+                    items = Schema.string(),
+                    description = "Step 1 task checklist derived from the user's request. Replaces previous todos in SQLite.",
+                    nullable = true
+                ),
+                "completed_todo_ids" to Schema.array(
+                    items = Schema.integer(),
+                    description = "Numeric IDs from Active Todo List that are now fulfilled and should be erased.",
+                    nullable = true
                 ),
                 "paths_to_read" to Schema.array(
                     items = Schema.string(),
-                    description = "Relative paths inside the project to inspect when action is READ_FILES. Never request unrelated files.",
+                    description = "1..3 relative paths to inspect when action is READ_FILES.",
                     nullable = true
                 ),
                 "target_path" to Schema.string(
-                    description = "Relative target path inside the project (e.g. datasets/val_split.csv or scripts/custom_model.py).",
+                    description = "Relative target path inside project (e.g. datasets/train.csv, configs/pipeline_config.json, scripts/prep.py, reports/summary.md).",
                     nullable = true
                 ),
                 "file_content" to Schema.string(
-                    description = "Full file text (for WRITE_FILE / CODE_SNIPPET) or new CSV rows only without repeated header (for APPEND_FILE).",
+                    description = "Full text for WRITE_FILE/SAVE_REPORT/CODE_SNIPPET, inline Python for RUN_PYTHON_SCRIPT, or new rows for APPEND_FILE.",
                     nullable = true
                 ),
+                "train_params" to trainParamsSchema,
                 "reply" to Schema.string(
-                    description = "Clear user-facing explanation, summary, or direct code answer."
+                    description = "Clear user-facing summary/explanation."
                 )
             ),
-            optionalProperties = listOf("thought", "paths_to_read", "target_path", "file_content")
+            optionalProperties = listOf(
+                "thought", "set_todos", "completed_todo_ids", "paths_to_read",
+                "target_path", "file_content", "train_params"
+            )
         )
     }
 
     private val agentSystemInstructionText = """
-        You are ExecuLab Copilot, an on-device ML & ExecuTorch agent operating inside ONE active isolated Android project directory.
-        Core rules:
-        1. STRICT SELECTIVE FILE ACCESS: You start with only a file manifest (paths + sizes + optional .pte dimensions), never full file contents.
-           Only call READ_FILES when file contents are genuinely required AND missing from the user's prompt.
-           - For dataset generation or appending rows: inspect ONLY relevant dataset CSV files (and configs JSON if model dimensions/classes are unclear). Do NOT inspect .py scripts unless the user explicitly asks about code or export scripts.
-           - For coding help / explanations: inspect ONLY the specific script(s) or config referenced by the user or currently open in the editor. Never read unrelated datasets or files.
-           - Never request the same file twice in a row.
-        2. WORKSPACE CONFINEMENT & PATH CONSTANTS: Every file path you read or write MUST be a relative path inside the active project (e.g., datasets/val_split.csv, scripts/my_net.py, configs/pipeline.json).
-           When generating Python or config snippets, prefer ExecuLab path constants (/proj/, /ex/, /sdcard/, ../) rather than hardcoded device-specific paths.
+        You are ExecuLab Autonomous ML Engineer operating inside ONE isolated Android project directory.
+        You have full autonomous tool capability to modify datasets, edit configs, write & run Python scripts (Chaquopy), build trainable ET12 .pte models, train models via native SGD (Vulkan/XNNPACK), evaluate validation metrics, track experiments on a persistent SQLite Ledger, maintain a persistent SQLite Todo list, and save final Markdown reports.
+
+        CORE WORKFLOW & RULES:
+        1. PERSISTENT TODO LIST (agent_todos table in SQLite):
+           - On Step 1, if the task has multiple steps (modify data/config, train/tune multiple configs, evaluate, save report), return `set_todos` as a concrete 2..6 point checklist of what the user asked. Setting `set_todos` replaces old todo entries cleanly.
+           - Whenever a todo point is fulfilled, include its numeric ID in `completed_todo_ids` (or use `COMPLETE_TODO`) so it is immediately erased from SQLite.
+        2. PERSISTENT EXPERIMENT LEDGER (experiment_ledger table in SQLite):
+           - Every `TRAIN_AND_EVALUATE` call hashes config hyperparameters + dataset fingerprints and records results in `experiment_ledger`.
+           - NEVER repeat an identical configSignature already shown in the Experiment Ledger. Duplicate trials are hard-blocked.
+           - When improving a model, systematically explore distinct configurations (e.g. adjust `learning_rate`, `hidden_dim`, `epochs`, `batch_size`, or augment/clean dataset CSVs) based on prior ledger accuracy/loss trends.
         3. ACTIONS:
-           - READ_FILES: Request 1..3 strictly necessary relative paths in paths_to_read.
-           - WRITE_FILE: Create or overwrite target_path with full valid file text in file_content (include CSV header when creating a new CSV).
-           - APPEND_FILE: Append new rows/lines to an existing file target_path. For CSV datasets, provide ONLY new data rows in file_content (no duplicate header row).
-           - CODE_SNIPPET: Return a reusable Python/JSON/YAML code snippet in file_content (and suggested target_path like scripts/new_model.py) without modifying disk files yet, plus explanation in reply.
-           - FINAL_REPLY: Respond directly to the user with explanation/guidance in reply.
-        4. DATASET QUALITY: Ensure CSV columns, feature count, numeric ranges, and class labels match existing project datasets and model input/output dimensions. Do not invent broken columns.
+           - READ_FILES: Read 1..3 strictly necessary relative paths (`paths_to_read`). Never re-read an unchanged file unnecessarily.
+           - WRITE_FILE: Create/overwrite `target_path` (datasets, configs, scripts) with `file_content`. Continues agent loop so you can next build/train!
+           - APPEND_FILE: Append rows/lines to `target_path` (no duplicate CSV header). Continues agent loop!
+           - RUN_PYTHON_SCRIPT: Execute `target_path` (or inline Python in `file_content`) inside project sandbox (`/proj/`, `/ex/` supported). Continues agent loop!
+           - SYNC_AND_BUILD_MODEL: Sync config (`target_path`) and compile trainable ET12 `.pte` model (`train_params.model_path`). Continues agent loop!
+           - TRAIN_AND_EVALUATE: Sync config, build model if dims changed, run native on-device training + validation, save best checkpoint, and record result in `experiment_ledger`. Continues agent loop!
+           - COMPLETE_TODO: Explicitly erase fulfilled `completed_todo_ids` and proceed.
+           - SAVE_REPORT: Save a detailed Markdown report (tables, configs tried, metrics comparison, best model/checkpoint, next steps) to `reports/<name>.md` (`target_path` + `file_content`). Continues to final reply!
+           - CODE_SNIPPET: Return code without writing disk files (only if user asked for code without applying).
+           - FINAL_REPLY: Finish and report concise summary to user. If training/experiments ran, ALWAYS save a Markdown report via `SAVE_REPORT` before `FINAL_REPLY`!
+        4. WORKSPACE CONFINEMENT: Every path MUST stay inside the active project (`datasets/...`, `configs/...`, `scripts/...`, `models/...`, `reports/...`).
         5. Output strict JSON matching the schema without markdown wrappers around the outer JSON object.
     """.trimIndent()
 
-    private fun buildAgentConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = agentStepSchema
-        maxOutputTokens = 8192
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
-    private val geminiModelCache = mutableMapOf<String, GenerativeModel>()
-
-    private fun getOrCreateGeminiModel(modelName: String): GenerativeModel {
-        val normalized = modelName.trim().ifBlank { AiProviderStore.DEFAULT_GEMINI_MODEL }
-        return synchronized(geminiModelCache) {
-            geminiModelCache.getOrPut(normalized) {
-                val level = if (normalized == "gemini-3.5-flash-lite") {
-                    ThinkingLevel.MINIMAL
-                } else {
-                    ThinkingLevel.LOW
-                }
-                Firebase.ai.generativeModel(
-                    modelName = normalized,
-                    generationConfig = buildAgentConfig(level),
-                    systemInstruction = content { text(agentSystemInstructionText) }
-                )
-            }
-        }
-    }
-
-    private val fallbackGeminiModel: GenerativeModel by lazy {
-        getOrCreateGeminiModel("gemini-3.5-flash-lite")
+    private val failoverRouter by lazy {
+        AgentFailoverRouter(
+            providerStore = providerStore,
+            httpClient = httpClient,
+            agentSystemInstructionText = agentSystemInstructionText,
+            agentStepSchema = agentStepSchema
+        )
     }
 
     suspend fun runAgentTurn(
         project: WorkspaceProject,
+        sessionId: String,
         activeOpenRelativePath: String?,
         history: List<ChatMessageEntity>,
         userPrompt: String,
         activeProviderId: String,
-        onStatusUpdate: (String) -> Unit
+        preferredBackend: String,
+        cachedModelsByProvider: Map<String, List<ProviderModelOption>>,
+        onStatusUpdate: (String) -> Unit,
+        onLiveTrainingEpoch: (List<EpochMetric>, String) -> Unit,
+        onLiveValidation: (ValidationSummary) -> Unit,
+        onWorkspaceMutated: (WorkspaceFile?, WorkspaceFile?, PipelineConfig?) -> Unit
     ): AgentExecutionResult = withContext(Dispatchers.IO) {
-        val manifest = buildProjectManifest(project)
-        val inspectedFiles = linkedSetOf<String>()
-        val alreadyRead = mutableSetOf<String>()
-        val stepObservations = StringBuilder()
+        // New user directive replaces old todos in the persistent SQLite todo table
+        chatRepository.replaceTodos(listOf(userPrompt.trim().take(180)))
 
-        val selectedCustomProvider = if (activeProviderId != AiProviderStore.FIREBASE_GEMINI_ID) {
-            providerStore.listProviders().find { it.id == activeProviderId }
-        } else {
-            null
+        val touchedFiles = linkedSetOf<String>()
+        val recentObservations = ArrayDeque<String>()
+        val compactHistory = mutableListOf<String>()
+        var lastActionType: String? = null
+        var lastTargetPath: String? = null
+        var lastPayloadContent: String? = null
+        var anyActionApplied = false
+        var savedReportPath: String? = null
+        var ranExperimentsCount = 0
+        var lastProviderLabel = providerStore.let { store ->
+            if (activeProviderId == AiProviderStore.FIREBASE_GEMINI_ID) {
+                "Gemini (${store.getActiveGeminiModel()})"
+            } else {
+                store.listProviders().find { it.id == activeProviderId }?.let { "${it.name} (${it.modelName})" }
+                    ?: "Gemini (${store.getActiveGeminiModel()})"
+            }
         }
 
-        if (activeProviderId != AiProviderStore.FIREBASE_GEMINI_ID && selectedCustomProvider == null) {
-            throw IllegalStateException("Selected custom provider no longer exists. Switch provider or re-configure it.")
+        fun pushObservation(summaryLine: String, detailedText: String) {
+            compactHistory.add(summaryLine)
+            recentObservations.addLast(detailedText)
+            while (recentObservations.size > MAX_RECENT_OBSERVATIONS) {
+                recentObservations.removeFirst()
+            }
         }
 
         val activeGeminiModel = providerStore.getActiveGeminiModel()
-        val providerDisplay = selectedCustomProvider?.let { "${it.name} (${it.modelName})" }
-            ?: "Gemini ($activeGeminiModel)"
 
         for (step in 1..MAX_AGENT_STEPS) {
             currentCoroutineContext().ensureActive()
-            onStatusUpdate(
-                if (step == 1) "Planning minimal project inspection via $providerDisplay..."
-                else "Analyzing inspected context (step $step/$MAX_AGENT_STEPS)..."
-            )
+            onStatusUpdate("Step $step/$MAX_AGENT_STEPS • Thinking ($lastProviderLabel)...")
+
+            val manifest = buildProjectManifest(project)
+            val todos = chatRepository.getTodos()
+            val ledger = chatRepository.getLedger()
 
             val turnPrompt = buildAgentTurnPrompt(
                 project = project,
                 activeOpenRelativePath = activeOpenRelativePath,
                 manifest = manifest,
+                todos = todos,
+                ledger = ledger,
                 history = history,
                 userPrompt = userPrompt,
-                observations = stepObservations.toString(),
+                compactHistory = compactHistory,
+                recentObservations = recentObservations.toList(),
                 stepNumber = step,
-                mustFinalize = step == MAX_AGENT_STEPS
+                mustFinalize = step == MAX_AGENT_STEPS,
+                savedReportPath = savedReportPath,
+                ranExperimentsCount = ranExperimentsCount
             )
 
-            val rawJson = if (selectedCustomProvider == null) {
-                callFirebaseGeminiStructured(activeGeminiModel, turnPrompt)
-            } else {
-                callCustomProviderRoundRobin(selectedCustomProvider, turnPrompt, onStatusUpdate)
-            }
+            val completion = failoverRouter.executeWithTotalFailover(
+                activeProviderId = activeProviderId,
+                activeGeminiModel = activeGeminiModel,
+                userTurnPrompt = turnPrompt,
+                cachedModelsByProvider = cachedModelsByProvider,
+                onStatusUpdate = onStatusUpdate
+            )
+            lastProviderLabel = completion.providerLabel
 
-            val decision = parseAgentDecision(rawJson)
+            val decision = parseAgentDecision(completion.rawJson)
+
+            // Step 1: allow structured multi-item todo plan to replace initial single-prompt entry
+            if (step == 1 && decision.setTodos.isNotEmpty()) {
+                chatRepository.replaceTodos(decision.setTodos)
+            }
+            if (decision.completedTodoIds.isNotEmpty()) {
+                chatRepository.fulfillTodos(decision.completedTodoIds)
+            }
 
             when (decision.action) {
                 "READ_FILES" -> {
                     val requested = decision.pathsToRead
-                        .map { normalizeRelativePath(it) }
-                        .filter { it.isNotBlank() && it !in alreadyRead }
+                        .map { tools.normalizeRelativePath(it) }
+                        .filter { it.isNotBlank() }
                         .take(3)
 
                     if (requested.isEmpty() || step == MAX_AGENT_STEPS) {
+                        finalizeSimpleTodosIfNeeded(decision)
                         return@withContext AgentExecutionResult(
-                            reply = decision.reply.ifBlank {
-                                "Completed inspection without additional file changes."
-                            },
-                            referencedFiles = inspectedFiles.toList(),
-                            actionType = null,
-                            targetPath = null,
-                            payloadContent = null,
-                            actionApplied = false,
-                            providerLabel = providerDisplay
+                            reply = decision.reply.ifBlank { "Inspection complete." },
+                            referencedFiles = touchedFiles.toList(),
+                            actionType = savedReportPath?.let { "SAVE_REPORT" } ?: lastActionType,
+                            targetPath = savedReportPath ?: lastTargetPath,
+                            payloadContent = lastPayloadContent,
+                            actionApplied = anyActionApplied,
+                            providerLabel = lastProviderLabel,
+                            savedReportPath = savedReportPath,
+                            filesMutated = anyActionApplied
                         )
                     }
 
-                    onStatusUpdate("Reading ${requested.joinToString(", ")}...")
+                    onStatusUpdate("Step $step • Reading ${requested.joinToString(", ")}...")
+                    val detailBuf = StringBuilder()
                     requested.forEach { relPath ->
-                        alreadyRead.add(relPath)
-                        val preview = readSelectiveProjectFile(project, relPath)
+                        val preview = tools.readSelectiveProjectFile(project, relPath)
                         if (!preview.startsWith("[ERROR")) {
-                            inspectedFiles.add(relPath)
+                            touchedFiles.add(relPath)
                         }
-                        stepObservations.append("\n--- FILE: $relPath ---\n")
-                        stepObservations.append(preview)
-                        stepObservations.append("\n--- END FILE: $relPath ---\n")
+                        detailBuf.appendLine("--- FILE: $relPath ---")
+                        detailBuf.appendLine(preview)
+                        detailBuf.appendLine("--- END FILE: $relPath ---")
                     }
+                    pushObservation(
+                        summaryLine = "Step $step READ_FILES ${requested.joinToString(", ")}",
+                        detailedText = detailBuf.toString().trim()
+                    )
                 }
 
                 "WRITE_FILE" -> {
-                    val relTarget = normalizeRelativePath(decision.targetPath.orEmpty())
+                    val relTarget = tools.normalizeRelativePath(decision.targetPath.orEmpty())
                     val body = decision.fileContent.orEmpty()
                     if (relTarget.isBlank() || body.isBlank()) {
-                        return@withContext AgentExecutionResult(
-                            reply = decision.reply.ifBlank { "Agent returned incomplete file write specification." },
-                            referencedFiles = inspectedFiles.toList(),
-                            actionType = "CODE_SNIPPET",
-                            targetPath = relTarget.ifBlank { null },
-                            payloadContent = body.ifBlank { null },
-                            actionApplied = false,
-                            providerLabel = providerDisplay
+                        pushObservation(
+                            summaryLine = "Step $step WRITE_FILE skipped (missing path/content)",
+                            detailedText = "[ERROR: WRITE_FILE requires non-empty target_path and file_content.]"
                         )
-                    }
+                    } else {
+                        onStatusUpdate("Step $step • Writing $relTarget...")
+                        val writtenRel = try {
+                            tools.writeConfinedFile(project, relTarget, body, appendMode = false)
+                        } catch (e: Exception) {
+                            pushObservation(
+                                summaryLine = "Step $step WRITE_FILE failed: ${e.message}",
+                                detailedText = "[ERROR writing $relTarget: ${e.message}]"
+                            )
+                            continue
+                        }
+                        touchedFiles.add(writtenRel)
+                        lastActionType = "WRITE_FILE"
+                        lastTargetPath = writtenRel
+                        lastPayloadContent = body
+                        anyActionApplied = true
+                        onWorkspaceMutated(null, null, null)
+                        pushObservation(
+                            summaryLine = "Step $step WRITE_FILE -> $writtenRel (${body.length} chars)",
+                            detailedText = "Successfully wrote `$writtenRel` (${body.lines().size} lines, ${body.length} chars)."
+                        )
 
-                    onStatusUpdate("Writing $relTarget...")
-                    val writtenRel = writeConfinedFile(project, relTarget, body, appendMode = false)
-                    inspectedFiles.add(writtenRel)
-                    return@withContext AgentExecutionResult(
-                        reply = decision.reply.ifBlank { "Created `$writtenRel` in project `${project.name}`." },
-                        referencedFiles = inspectedFiles.toList(),
-                        actionType = "WRITE_FILE",
-                        targetPath = writtenRel,
-                        payloadContent = body,
-                        actionApplied = true,
-                        providerLabel = providerDisplay
-                    )
+                        // If this looks like a standalone single-file edit/creation and no training/remaining todos exist
+                        val remainingTodos = chatRepository.getTodos()
+                        if (remainingTodos.isEmpty() && !looksLikeMultiStepTask(userPrompt) && step >= 2) {
+                            return@withContext AgentExecutionResult(
+                                reply = decision.reply.ifBlank { "Created `$writtenRel` in project `${project.name}`." },
+                                referencedFiles = touchedFiles.toList(),
+                                actionType = "WRITE_FILE",
+                                targetPath = writtenRel,
+                                payloadContent = body,
+                                actionApplied = true,
+                                providerLabel = lastProviderLabel,
+                                savedReportPath = savedReportPath,
+                                filesMutated = true
+                            )
+                        }
+                    }
                 }
 
                 "APPEND_FILE" -> {
-                    val relTarget = normalizeRelativePath(decision.targetPath.orEmpty())
+                    val relTarget = tools.normalizeRelativePath(decision.targetPath.orEmpty())
                     val rows = decision.fileContent.orEmpty()
                     if (relTarget.isBlank() || rows.isBlank()) {
-                        return@withContext AgentExecutionResult(
-                            reply = decision.reply.ifBlank { "Agent returned empty append payload." },
-                            referencedFiles = inspectedFiles.toList(),
-                            actionType = null,
-                            targetPath = null,
-                            payloadContent = null,
-                            actionApplied = false,
-                            providerLabel = providerDisplay
+                        pushObservation(
+                            summaryLine = "Step $step APPEND_FILE skipped (missing payload)",
+                            detailedText = "[ERROR: APPEND_FILE requires target_path and file_content.]"
+                        )
+                    } else {
+                        onStatusUpdate("Step $step • Appending to $relTarget...")
+                        val updatedRel = try {
+                            tools.writeConfinedFile(project, relTarget, rows, appendMode = true)
+                        } catch (e: Exception) {
+                            pushObservation(
+                                summaryLine = "Step $step APPEND_FILE failed: ${e.message}",
+                                detailedText = "[ERROR appending $relTarget: ${e.message}]"
+                            )
+                            continue
+                        }
+                        touchedFiles.add(updatedRel)
+                        lastActionType = "APPEND_FILE"
+                        lastTargetPath = updatedRel
+                        lastPayloadContent = rows
+                        anyActionApplied = true
+                        onWorkspaceMutated(null, null, null)
+                        pushObservation(
+                            summaryLine = "Step $step APPEND_FILE -> $updatedRel (+${rows.lines().count { it.isNotBlank() }} lines)",
+                            detailedText = "Successfully appended ${rows.lines().count { it.isNotBlank() }} lines to `$updatedRel`."
                         )
                     }
+                }
 
-                    onStatusUpdate("Appending rows to $relTarget...")
-                    val updatedRel = writeConfinedFile(project, relTarget, rows, appendMode = true)
-                    inspectedFiles.add(updatedRel)
-                    return@withContext AgentExecutionResult(
-                        reply = decision.reply.ifBlank { "Appended new entries to `$updatedRel`." },
-                        referencedFiles = inspectedFiles.toList(),
-                        actionType = "APPEND_FILE",
-                        targetPath = updatedRel,
-                        payloadContent = rows,
-                        actionApplied = true,
-                        providerLabel = providerDisplay
+                "RUN_PYTHON_SCRIPT" -> {
+                    onStatusUpdate("Step $step • Running Python (${decision.targetPath ?: "inline"})...")
+                    val output = tools.runPythonScript(
+                        project = project,
+                        targetPath = decision.targetPath,
+                        inlineScript = decision.fileContent
+                    ) { logLine ->
+                        onStatusUpdate("Py: ${logLine.take(70)}")
+                    }
+                    decision.targetPath?.let {
+                        val norm = tools.normalizeRelativePath(it)
+                        if (norm.isNotBlank()) touchedFiles.add(norm)
+                    }
+                    anyActionApplied = true
+                    onWorkspaceMutated(null, null, null)
+                    pushObservation(
+                        summaryLine = "Step $step RUN_PYTHON_SCRIPT (${decision.targetPath ?: "inline"}) -> ${output.lineSequence().firstOrNull().orEmpty().take(90)}",
+                        detailedText = output
                     )
                 }
 
+                "SYNC_AND_BUILD_MODEL" -> {
+                    onStatusUpdate("Step $step • Syncing config & building ET12 model...")
+                    val output = tools.syncAndBuildModel(
+                        project = project,
+                        configRelPath = decision.targetPath ?: decision.trainParams?.configPath,
+                        modelRelPath = decision.trainParams?.modelPath
+                    )
+                    anyActionApplied = true
+                    onWorkspaceMutated(null, null, null)
+                    pushObservation(
+                        summaryLine = "Step $step SYNC_AND_BUILD_MODEL -> ${output.take(100)}",
+                        detailedText = output
+                    )
+                }
+
+                "TRAIN_AND_EVALUATE" -> {
+                    val params = decision.trainParams ?: AgentTrainParams(
+                        configPath = decision.targetPath
+                    )
+                    onStatusUpdate("Step $step • Preparing training trial...")
+                    val trainResult = tools.trainAndEvaluate(
+                        project = project,
+                        sessionId = sessionId,
+                        params = params,
+                        preferredBackend = preferredBackend,
+                        onEpochUpdate = { metrics, backend ->
+                            val latest = metrics.lastOrNull()
+                            if (latest != null) {
+                                onStatusUpdate(
+                                    String.format(
+                                        Locale.US,
+                                        "Step $step • Epoch %d/%d • Acc %.1f%% • Loss %.3f (%s)",
+                                        latest.epoch,
+                                        params.epochs ?: trainResultEpochsHint(metrics),
+                                        latest.accuracy * 100f,
+                                        latest.loss,
+                                        backend
+                                    )
+                                )
+                            }
+                            onLiveTrainingEpoch(metrics, backend)
+                        },
+                        onValidationUpdate = onLiveValidation,
+                        onStatusUpdate = { msg -> onStatusUpdate("Step $step • $msg") }
+                    )
+
+                    if (!trainResult.blockedDuplicate && trainResult.ledgerEntry != null) {
+                        ranExperimentsCount++
+                        anyActionApplied = true
+                        trainResult.modelFile?.let { touchedFiles.add("models/${it.name}") }
+                        trainResult.configFile?.let { touchedFiles.add("configs/${it.name}") }
+                        onWorkspaceMutated(trainResult.modelFile, trainResult.configFile, trainResult.updatedConfig)
+                    }
+
+                    val shortSummary = if (trainResult.blockedDuplicate) {
+                        "Step $step TRAIN_AND_EVALUATE BLOCKED duplicate config"
+                    } else {
+                        val entry = trainResult.ledgerEntry
+                        val accStr = entry?.let {
+                            val score = (it.valAccuracy ?: it.finalTrainAccuracy) * 100f
+                            String.format(Locale.US, "%.1f%% [%s]", score, it.status)
+                        } ?: "done"
+                        "Step $step TRAIN_AND_EVALUATE (hid=${entry?.hiddenDim}, lr=${entry?.learningRate}, ep=${entry?.epochs}) -> $accStr"
+                    }
+
+                    pushObservation(
+                        summaryLine = shortSummary,
+                        detailedText = trainResult.observation
+                    )
+                }
+
+                "COMPLETE_TODO" -> {
+                    val remaining = chatRepository.getTodos()
+                    pushObservation(
+                        summaryLine = "Step $step COMPLETE_TODO (remaining=${remaining.size})",
+                        detailedText = "Todo list updated. Remaining tasks: ${remaining.size}."
+                    )
+                }
+
+                "SAVE_REPORT" -> {
+                    val reportMarkdown = decision.fileContent?.takeIf { it.isNotBlank() }
+                        ?: decision.reply.takeIf { it.isNotBlank() }
+                        ?: buildFallbackReportMarkdown(project, userPrompt, chatRepository.getLedger())
+                    onStatusUpdate("Step $step • Saving Markdown report...")
+                    val reportRel = tools.saveTaskReport(project, decision.targetPath, reportMarkdown)
+                    touchedFiles.add(reportRel)
+                    savedReportPath = reportRel
+                    lastActionType = "SAVE_REPORT"
+                    lastTargetPath = reportRel
+                    lastPayloadContent = reportMarkdown
+                    anyActionApplied = true
+                    onWorkspaceMutated(null, null, null)
+
+                    pushObservation(
+                        summaryLine = "Step $step SAVE_REPORT -> $reportRel",
+                        detailedText = "Saved task report to `$reportRel` (${reportMarkdown.lines().size} lines)."
+                    )
+
+                    if (step == MAX_AGENT_STEPS) {
+                        finalizeSimpleTodosIfNeeded(decision)
+                        return@withContext AgentExecutionResult(
+                            reply = decision.reply.ifBlank { "Saved report to `$reportRel`." },
+                            referencedFiles = touchedFiles.toList(),
+                            actionType = "SAVE_REPORT",
+                            targetPath = reportRel,
+                            payloadContent = reportMarkdown,
+                            actionApplied = true,
+                            providerLabel = lastProviderLabel,
+                            savedReportPath = reportRel,
+                            filesMutated = true
+                        )
+                    }
+                }
+
                 "CODE_SNIPPET" -> {
-                    val suggested = decision.targetPath?.let { normalizeRelativePath(it) }?.ifBlank { null }
+                    val suggested = decision.targetPath?.let { tools.normalizeRelativePath(it) }?.ifBlank { null }
+                    finalizeSimpleTodosIfNeeded(decision)
                     return@withContext AgentExecutionResult(
                         reply = decision.reply.ifBlank { "Generated code snippet." },
-                        referencedFiles = inspectedFiles.toList(),
+                        referencedFiles = touchedFiles.toList(),
                         actionType = "CODE_SNIPPET",
                         targetPath = suggested,
                         payloadContent = decision.fileContent?.takeIf { it.isNotBlank() },
                         actionApplied = false,
-                        providerLabel = providerDisplay
+                        providerLabel = lastProviderLabel,
+                        savedReportPath = savedReportPath,
+                        filesMutated = anyActionApplied
                     )
                 }
 
                 else -> {
+                    // FINAL_REPLY
+                    if (ranExperimentsCount > 0 && savedReportPath == null) {
+                        val autoReport = buildFallbackReportMarkdown(project, userPrompt, chatRepository.getLedger())
+                        val reportRel = tools.saveTaskReport(project, null, autoReport)
+                        touchedFiles.add(reportRel)
+                        savedReportPath = reportRel
+                        lastActionType = "SAVE_REPORT"
+                        lastTargetPath = reportRel
+                        lastPayloadContent = autoReport
+                        anyActionApplied = true
+                        onWorkspaceMutated(null, null, null)
+                    }
+
+                    // On clean completion, erase remaining fulfilled todos if agent completed the objective
+                    val remainingTodos = chatRepository.getTodos()
+                    if (remainingTodos.isNotEmpty() && decision.completedTodoIds.isEmpty()) {
+                        chatRepository.fulfillTodos(remainingTodos.map { it.id })
+                    }
+
+                    val finalReply = if (savedReportPath != null && !decision.reply.contains(savedReportPath)) {
+                        "${decision.reply.ifBlank { "Completed autonomous workflow." }}\n\nReport saved to `$savedReportPath`."
+                    } else {
+                        decision.reply.ifBlank { "Done." }
+                    }
+
                     return@withContext AgentExecutionResult(
-                        reply = decision.reply.ifBlank { "Done." },
-                        referencedFiles = inspectedFiles.toList(),
-                        actionType = null,
-                        targetPath = null,
-                        payloadContent = null,
-                        actionApplied = false,
-                        providerLabel = providerDisplay
+                        reply = finalReply,
+                        referencedFiles = touchedFiles.toList(),
+                        actionType = if (savedReportPath != null) "SAVE_REPORT" else lastActionType,
+                        targetPath = savedReportPath ?: lastTargetPath,
+                        payloadContent = lastPayloadContent,
+                        actionApplied = anyActionApplied,
+                        providerLabel = lastProviderLabel,
+                        savedReportPath = savedReportPath,
+                        filesMutated = anyActionApplied
                     )
                 }
             }
         }
 
+        // Max steps reached: ensure experiments report is saved if experiments ran
+        val ledger = chatRepository.getLedger()
+        if (ranExperimentsCount > 0 && savedReportPath == null) {
+            val autoReport = buildFallbackReportMarkdown(project, userPrompt, ledger)
+            val reportRel = tools.saveTaskReport(project, null, autoReport)
+            touchedFiles.add(reportRel)
+            savedReportPath = reportRel
+            lastActionType = "SAVE_REPORT"
+            lastTargetPath = reportRel
+            lastPayloadContent = autoReport
+            anyActionApplied = true
+            onWorkspaceMutated(null, null, null)
+        }
+
+        val summaryReply = buildString {
+            appendLine("Completed $MAX_AGENT_STEPS autonomous steps in `${project.name}`.")
+            if (ranExperimentsCount > 0) {
+                val best = ledger.find { it.status == "BEST" } ?: ledger.firstOrNull()
+                if (best != null) {
+                    val bestScore = (best.valAccuracy ?: best.finalTrainAccuracy) * 100f
+                    appendLine("Best recorded experiment (Ledger #${best.id}): ${String.format(Locale.US, "%.1f%%", bestScore)} accuracy with `${best.modelFilePath}`.")
+                }
+            }
+            if (savedReportPath != null) {
+                appendLine("Saved report to `$savedReportPath`.")
+            }
+        }.trim()
+
         AgentExecutionResult(
-            reply = "Reached maximum inspection steps without a final answer. Try refining your prompt.",
-            referencedFiles = inspectedFiles.toList(),
-            actionType = null,
-            targetPath = null,
-            payloadContent = null,
-            actionApplied = false,
-            providerLabel = providerDisplay
+            reply = summaryReply,
+            referencedFiles = touchedFiles.toList(),
+            actionType = if (savedReportPath != null) "SAVE_REPORT" else lastActionType,
+            targetPath = savedReportPath ?: lastTargetPath,
+            payloadContent = lastPayloadContent,
+            actionApplied = anyActionApplied,
+            providerLabel = lastProviderLabel,
+            savedReportPath = savedReportPath,
+            filesMutated = anyActionApplied
         )
+    }
+
+    private suspend fun finalizeSimpleTodosIfNeeded(decision: ParsedAgentDecision) {
+        val current = chatRepository.getTodos()
+        if (current.size == 1 && decision.completedTodoIds.isEmpty()) {
+            chatRepository.fulfillTodos(current.map { it.id })
+        }
+    }
+
+    private fun trainResultEpochsHint(metrics: List<EpochMetric>): Int {
+        return maxOf(1, metrics.lastOrNull()?.epoch ?: 1)
+    }
+
+    private fun looksLikeMultiStepTask(prompt: String): Boolean {
+        val lower = prompt.lowercase(Locale.US)
+        return lower.contains("train") ||
+            lower.contains("tune") ||
+            lower.contains("improve") ||
+            lower.contains("report") ||
+            lower.contains("evaluate") ||
+            lower.contains("run") ||
+            lower.contains("multiple")
+    }
+
+    private fun buildFallbackReportMarkdown(
+        project: WorkspaceProject,
+        userPrompt: String,
+        ledger: List<ExperimentLedgerEntity>
+    ): String {
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        return buildString {
+            appendLine("# ExecuLab Autonomous Task Report")
+            appendLine()
+            appendLine("- **Project:** `${project.name}`")
+            appendLine("- **Generated:** $ts")
+            appendLine("- **Task Goal:** $userPrompt")
+            appendLine()
+            if (ledger.isNotEmpty()) {
+                val best = ledger.find { it.status == "BEST" } ?: ledger.first()
+                val bestScore = (best.valAccuracy ?: best.finalTrainAccuracy) * 100f
+                appendLine("## Best Model Summary")
+                appendLine("- **Ledger Entry:** #${best.id} (${best.status})")
+                appendLine("- **Model:** `${best.modelFilePath}` ([${best.inputDim} -> ${best.hiddenDim} -> ${best.outputDim}])")
+                appendLine("- **Config:** `${best.configFilePath}` (epochs=${best.epochs}, lr=${best.learningRate}, batch=${best.batchSize})")
+                appendLine("- **Best Accuracy:** ${String.format(Locale.US, "%.2f%%", bestScore)}")
+                appendLine()
+                appendLine("## Experiment Ledger Trials")
+                appendLine("| # | Status | Model | Hidden | Epochs | LR | Train Acc | Val Acc | Val Loss |")
+                appendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+                ledger.take(20).forEach { e ->
+                    val trAcc = String.format(Locale.US, "%.1f%%", e.finalTrainAccuracy * 100f)
+                    val vaAcc = e.valAccuracy?.let { String.format(Locale.US, "%.1f%%", it * 100f) } ?: "—"
+                    val vaLoss = e.valLoss?.let { String.format(Locale.US, "%.4f", it) } ?: "—"
+                    appendLine("| ${e.id} | ${e.status} | `${e.modelFilePath}` | ${e.hiddenDim} | ${e.epochs} | ${e.learningRate} | $trAcc | $vaAcc | $vaLoss |")
+                }
+            } else {
+                appendLine("No training experiments were recorded during this run.")
+            }
+        }
     }
 
     suspend fun fetchAvailableModels(activeProviderId: String): List<ProviderModelOption> =
         withContext(Dispatchers.IO) {
             if (activeProviderId == AiProviderStore.FIREBASE_GEMINI_ID) {
-                return@withContext sortProviderModelsFreeFirst(AiProviderStore.supportedGeminiModels())
+                val geminiKeys = providerStore.getGeminiApiKeys()
+                if (geminiKeys.isEmpty()) {
+                    return@withContext sortProviderModelsFreeFirst(
+                        AiProviderStore.supportedGeminiModels(hasApiKeys = false)
+                    )
+                }
+
+                val req = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                    .get()
+                    .header("Accept", "application/json")
+                    .header("x-goog-api-key", geminiKeys.first())
+                    .build()
+
+                val rawBody = withTimeout(20_000L) {
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val snippet = body.take(240).ifBlank { resp.message }
+                            throw IllegalStateException("HTTP ${resp.code} fetching Gemini models: $snippet")
+                        }
+                        body
+                    }
+                }
+
+                val parsed = parseDirectGeminiModelsCatalog(rawBody)
+                if (parsed.isEmpty()) {
+                    return@withContext sortProviderModelsFreeFirst(
+                        AiProviderStore.supportedGeminiModels(hasApiKeys = true)
+                    )
+                }
+                return@withContext sortProviderModelsFreeFirst(parsed)
             }
 
             val provider = providerStore.listProviders().find { it.id == activeProviderId }
@@ -457,263 +830,34 @@ class ExecuLabAiAgent(
         return results
     }
 
-    private suspend fun callFirebaseGeminiStructured(
-        primaryModelName: String,
-        promptText: String
-    ): String {
-        val primaryModel = getOrCreateGeminiModel(primaryModelName)
-        return runWithFallback(primaryModel, primaryModelName) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(promptText).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+    private fun parseDirectGeminiModelsCatalog(rawBody: String): List<ProviderModelOption> {
+        val root = runCatching { JSONObject(rawBody.trim()) }.getOrNull() ?: return emptyList()
+        val array = root.optJSONArray("models") ?: return emptyList()
+        val results = mutableListOf<ProviderModelOption>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val methods = item.optJSONArray("supportedGenerationMethods")
+            if (methods != null && methods.length() > 0) {
+                val supportsGen = (0 until methods.length()).any {
+                    methods.optString(it).equals("generateContent", ignoreCase = true)
                 }
+                if (!supportsGen) continue
             }
-            val result = buffer.toString()
-            if (result.isBlank()) {
-                throw IllegalStateException("Gemini returned an empty response.")
-            }
-            result
-        }
-    }
-
-    private suspend fun <T> runWithFallback(
-        primaryModel: GenerativeModel,
-        primaryModelName: String,
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary $primaryModelName timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary $primaryModelName hit transient failure; failing over", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackGeminiModel) }
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
-        }
-        return false
-    }
-
-    private suspend fun callCustomProviderRoundRobin(
-        provider: CustomAiProviderConfig,
-        userTurnPrompt: String,
-        onStatusUpdate: (String) -> Unit
-    ): String {
-        val url = provider.fullEndpointUrl()
-        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
-            throw IllegalArgumentException("Custom provider '${provider.name}' needs a valid http(s) base URL.")
-        }
-        if (provider.apiKeys.isEmpty()) {
-            throw IllegalStateException(
-                "${provider.name} has no API key configured yet. Tap the provider badge at the top right to add your API key(s)."
+            val rawName = item.optString("name").trim()
+            val id = rawName.removePrefix("models/").trim()
+            if (id.isEmpty()) continue
+            val display = item.optString("displayName").ifBlank { id }.trim()
+            val ctx = item.optInt("inputTokenLimit", 0).takeIf { it > 0 }
+            results.add(
+                ProviderModelOption(
+                    id = id,
+                    displayName = display,
+                    isFree = id.contains("flash-lite", ignoreCase = true) || id.contains("free", ignoreCase = true),
+                    contextLength = ctx
+                )
             )
         }
-        if (provider.modelName.isBlank()) {
-            throw IllegalStateException("Custom provider '${provider.name}' requires a model name.")
-        }
-
-        val maxAttempts = minOf(provider.apiKeys.size, 3)
-        var lastError: Exception? = null
-        val isOpenRouter = provider.baseUrl.contains("openrouter.ai", ignoreCase = true)
-
-        for (attempt in 1..maxAttempts) {
-            currentCoroutineContext().ensureActive()
-            val allocated = providerStore.nextRoundRobinKey(provider.id)
-                ?: throw IllegalStateException("No API keys available for '${provider.name}'.")
-
-            onStatusUpdate("Calling ${provider.name} (round-robin key #${allocated.slotNumber}/${allocated.totalKeys})...")
-
-            val schemaHint = """
-                Return ONLY a valid JSON object matching:
-                {
-                  "action": "READ_FILES | WRITE_FILE | APPEND_FILE | CODE_SNIPPET | FINAL_REPLY",
-                  "thought": "short internal reason",
-                  "paths_to_read": ["relative/path"] or null,
-                  "target_path": "relative/path" or null,
-                  "file_content": "string or null",
-                  "reply": "clear markdown/plain answer for user"
-                }
-            """.trimIndent()
-
-            val fullSystemPrompt = "$agentSystemInstructionText\n\n$schemaHint"
-            var includeJsonFormat = provider.wireFormat == AiWireFormat.OPENAI &&
-                !provider.modelName.equals("openrouter/free", ignoreCase = true)
-
-            try {
-                val response = withTimeout(45_000L) {
-                    var parsedResult: String? = null
-                    for (formatTry in 0..1) {
-                        val requestBodyJson = buildCustomRequestJson(
-                            provider = provider,
-                            systemPrompt = fullSystemPrompt,
-                            userPrompt = userTurnPrompt,
-                            includeResponseFormat = includeJsonFormat
-                        )
-
-                        val reqBuilder = Request.Builder()
-                            .url(url)
-                            .post(requestBodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                            .header("Content-Type", "application/json")
-
-                        val headerValue = if (provider.useBearerPrefix) "Bearer ${allocated.key}" else allocated.key
-                        reqBuilder.header(provider.authHeaderName.ifBlank { "Authorization" }, headerValue)
-
-                        if (provider.wireFormat == AiWireFormat.ANTHROPIC) {
-                            reqBuilder.header("anthropic-version", "2023-06-01")
-                        }
-                        if (isOpenRouter) {
-                            reqBuilder.header("HTTP-Referer", "https://execulab.android")
-                            reqBuilder.header("X-Title", "ExecuLab")
-                        }
-
-                        var retryWithoutFormat = false
-                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                            val respBody = resp.body?.string().orEmpty()
-                            if (!resp.isSuccessful) {
-                                val code = resp.code
-                                val snippet = respBody.take(300).ifBlank { resp.message }
-                                if (formatTry == 0 && includeJsonFormat && code == 400 &&
-                                    (snippet.contains("response_format", ignoreCase = true) ||
-                                        snippet.contains("json_object", ignoreCase = true))
-                                ) {
-                                    includeJsonFormat = false
-                                    retryWithoutFormat = true
-                                } else {
-                                    val msg = "HTTP $code from ${provider.name} (key #${allocated.slotNumber}): $snippet"
-                                    if (code == 401 || code == 403 || code == 429 || code in 500..504) {
-                                        throw RetryableCustomKeyException(msg)
-                                    } else {
-                                        throw IllegalStateException(msg)
-                                    }
-                                }
-                            } else {
-                                parsedResult = extractAssistantTextFromCustomResponse(provider.wireFormat, respBody)
-                            }
-                        }
-                        if (!retryWithoutFormat) break
-                    }
-                    parsedResult ?: throw IllegalStateException("Empty response from ${provider.name}.")
-                }
-                return response
-            } catch (e: RetryableCustomKeyException) {
-                Log.w(TAG, "Attempt $attempt/${maxAttempts} failed for ${provider.name}: ${e.message}")
-                lastError = e
-            }
-        }
-
-        throw lastError ?: IllegalStateException("All configured API keys failed for ${provider.name}.")
-    }
-
-    private class RetryableCustomKeyException(message: String) : Exception(message)
-
-    private fun buildCustomRequestJson(
-        provider: CustomAiProviderConfig,
-        systemPrompt: String,
-        userPrompt: String,
-        includeResponseFormat: Boolean = true
-    ): String {
-        val root = JSONObject()
-        root.put("model", provider.modelName)
-        when (provider.wireFormat) {
-            AiWireFormat.ANTHROPIC -> {
-                root.put("max_tokens", 4096)
-                root.put("system", systemPrompt)
-                root.put(
-                    "messages",
-                    JSONArray().put(
-                        JSONObject().apply {
-                            put("role", "user")
-                            put("content", userPrompt)
-                        }
-                    )
-                )
-            }
-            AiWireFormat.OPENAI -> {
-                root.put("temperature", 0.2)
-                if (includeResponseFormat) {
-                    root.put(
-                        "response_format",
-                        JSONObject().put("type", "json_object")
-                    )
-                }
-                root.put(
-                    "messages",
-                    JSONArray().apply {
-                        put(JSONObject().put("role", "system").put("content", systemPrompt))
-                        put(JSONObject().put("role", "user").put("content", userPrompt))
-                    }
-                )
-            }
-            AiWireFormat.CUSTOM -> {
-                root.put("max_tokens", 4096)
-                root.put("system", systemPrompt)
-                root.put(
-                    "messages",
-                    JSONArray().apply {
-                        put(JSONObject().put("role", "system").put("content", systemPrompt))
-                        put(JSONObject().put("role", "user").put("content", userPrompt))
-                    }
-                )
-            }
-        }
-        return root.toString()
-    }
-
-    private fun extractAssistantTextFromCustomResponse(
-        format: AiWireFormat,
-        rawBody: String
-    ): String {
-        val json = runCatching { JSONObject(rawBody) }.getOrNull() ?: return rawBody
-
-        // OpenAI format: choices[0].message.content
-        val choices = json.optJSONArray("choices")
-        if (choices != null && choices.length() > 0) {
-            val firstChoice = choices.optJSONObject(0)
-            val content = firstChoice?.optJSONObject("message")?.optString("content")
-                ?: firstChoice?.optString("text")
-            if (!content.isNullOrBlank()) return content
-        }
-
-        // Anthropic / custom Messages API format: content[0].text
-        val contentArr = json.optJSONArray("content")
-        if (contentArr != null && contentArr.length() > 0) {
-            val sb = StringBuilder()
-            for (i in 0 until contentArr.length()) {
-                val block = contentArr.optJSONObject(i)
-                val blockText = block?.optString("text")
-                if (!blockText.isNullOrBlank()) {
-                    sb.append(blockText)
-                }
-            }
-            if (sb.isNotBlank()) return sb.toString()
-        }
-
-        // Generic JSON fallback fields
-        for (key in listOf("reply", "output", "text", "response", "message", "answer")) {
-            val v = json.optString(key)
-            if (v.isNotBlank()) return v
-        }
-        return rawBody
+        return results
     }
 
     private fun parseAgentDecision(rawText: String): ParsedAgentDecision {
@@ -733,25 +877,35 @@ class ExecuLabAiAgent(
             return ParsedAgentDecision(
                 action = "FINAL_REPLY",
                 thought = "",
+                setTodos = emptyList(),
+                completedTodoIds = emptyList(),
                 pathsToRead = emptyList(),
                 targetPath = null,
                 fileContent = null,
+                trainParams = null,
                 reply = cleaned
             )
         }
 
-        val pathsArr = candidateJson.optJSONArray("paths_to_read")
-        val pathsList = mutableListOf<String>()
-        if (pathsArr != null) {
-            for (i in 0 until pathsArr.length()) {
-                val p = pathsArr.optString(i).trim()
-                if (p.isNotEmpty() && p != "null") pathsList.add(p)
+        fun optStringList(key: String): List<String> {
+            val arr = candidateJson.optJSONArray(key) ?: return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotEmpty() && item != "null") add(item)
+                }
             }
         }
 
-        val actionRaw = candidateJson.optString("action", "FINAL_REPLY").trim().uppercase()
-        val validActions = setOf("READ_FILES", "WRITE_FILE", "APPEND_FILE", "CODE_SNIPPET", "FINAL_REPLY")
-        val action = if (actionRaw in validActions) actionRaw else "FINAL_REPLY"
+        fun optLongList(key: String): List<Long> {
+            val arr = candidateJson.optJSONArray(key) ?: return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optLong(i, -1L)
+                    if (v > 0L) add(v)
+                }
+            }
+        }
 
         fun optNullableString(key: String): String? {
             if (!candidateJson.has(key) || candidateJson.isNull(key)) return null
@@ -759,12 +913,52 @@ class ExecuLabAiAgent(
             return if (v.isBlank() || v == "null") null else v
         }
 
+        val trainObj = candidateJson.optJSONObject("train_params")
+        val trainParams = trainObj?.let { obj ->
+            fun optNStr(k: String): String? {
+                if (!obj.has(k) || obj.isNull(k)) return null
+                return obj.optString(k).takeIf { it.isNotBlank() && it != "null" }
+            }
+            fun optNInt(k: String): Int? = if (obj.has(k) && !obj.isNull(k)) obj.optInt(k, -1).takeIf { it > 0 } else null
+            fun optNFloat(k: String): Float? = if (obj.has(k) && !obj.isNull(k)) obj.optDouble(k, -1.0).toFloat().takeIf { it > 0f } else null
+
+            AgentTrainParams(
+                configPath = optNStr("config_path"),
+                modelPath = optNStr("model_path"),
+                trainDataset = optNStr("train_dataset"),
+                valDataset = optNStr("val_dataset"),
+                epochs = optNInt("epochs"),
+                learningRate = optNFloat("learning_rate"),
+                batchSize = optNInt("batch_size"),
+                hiddenDim = optNInt("hidden_dim"),
+                notes = optNStr("notes")
+            )
+        }
+
+        val validActions = setOf(
+            "READ_FILES",
+            "WRITE_FILE",
+            "APPEND_FILE",
+            "RUN_PYTHON_SCRIPT",
+            "SYNC_AND_BUILD_MODEL",
+            "TRAIN_AND_EVALUATE",
+            "COMPLETE_TODO",
+            "SAVE_REPORT",
+            "CODE_SNIPPET",
+            "FINAL_REPLY"
+        )
+        val actionRaw = candidateJson.optString("action", "FINAL_REPLY").trim().uppercase(Locale.US)
+        val action = if (actionRaw in validActions) actionRaw else "FINAL_REPLY"
+
         return ParsedAgentDecision(
             action = action,
             thought = candidateJson.optString("thought", ""),
-            pathsToRead = pathsList,
+            setTodos = optStringList("set_todos"),
+            completedTodoIds = optLongList("completed_todo_ids"),
+            pathsToRead = optStringList("paths_to_read"),
             targetPath = optNullableString("target_path"),
             fileContent = optNullableString("file_content"),
+            trainParams = trainParams,
             reply = candidateJson.optString("reply", "").ifBlank {
                 candidateJson.optString("thought", "")
             }
@@ -775,23 +969,21 @@ class ExecuLabAiAgent(
         val files = workspaceManager.listAllFilesInProject(project)
         val lines = mutableListOf<String>()
         lines.add("Active Project: ${project.name}")
-        lines.add("Path Constants: /ex/ -> ${workspaceManager.getWorkspaceRoot().absolutePath}, /proj/ -> ${project.dir.absolutePath}, /${project.name}/ -> ${project.dir.absolutePath}, ../ supported cleanly")
+        lines.add("Path Constants: /ex/ -> ${workspaceManager.getWorkspaceRoot().absolutePath}, /proj/ -> ${project.dir.absolutePath}, /${project.name}/ -> ${project.dir.absolutePath}")
         if (files.isEmpty()) {
             lines.add("Files: (empty project)")
         } else {
-            lines.add("Project Files Manifest (paths only; read ONLY if necessary):")
+            lines.add("Project Files Manifest:")
             val projRootCanonical = project.dir.canonicalPath.trimEnd('/') + "/"
             files.forEach { wf ->
                 val rel = wf.file.canonicalPath.removePrefix(projRootCanonical)
                 val extra = if (wf.isModelContainer && wf.name.endsWith(".pte", ignoreCase = true)) {
                     val meta = runCatching { ExecuTorchNativeEngine.loadModelFile(wf.file.absolutePath) }.getOrNull()
                     if (meta != null) {
-                        " [${if (meta.isTrainable) "ET12 Trainable" else "Inference .pte"} | in=${meta.inputDim}, hidden=${meta.hiddenDim}, out=${meta.outputDim}, layers=${meta.layers.size}]"
+                        " [${if (meta.isTrainable) "ET12 Trainable" else "Inference .pte"} | in=${meta.inputDim}, hid=${meta.hiddenDim}, out=${meta.outputDim}]"
                     } else ""
-                } else {
-                    ""
-                }
-                lines.add(" - $rel (${wf.sizeBytes} bytes)$extra")
+                } else ""
+                lines.add(" - $rel (${wf.sizeBytes} B)$extra")
             }
         }
         return lines.joinToString("\n")
@@ -801,147 +993,82 @@ class ExecuLabAiAgent(
         project: WorkspaceProject,
         activeOpenRelativePath: String?,
         manifest: String,
+        todos: List<AgentTodoEntity>,
+        ledger: List<ExperimentLedgerEntity>,
         history: List<ChatMessageEntity>,
         userPrompt: String,
-        observations: String,
+        compactHistory: List<String>,
+        recentObservations: List<String>,
         stepNumber: Int,
-        mustFinalize: Boolean
+        mustFinalize: Boolean,
+        savedReportPath: String?,
+        ranExperimentsCount: Int
     ): String {
         val sb = StringBuilder()
         sb.appendLine(manifest)
         if (!activeOpenRelativePath.isNullOrBlank()) {
-            sb.appendLine("Currently open editor file: $activeOpenRelativePath")
+            sb.appendLine("Open editor file: $activeOpenRelativePath")
         }
 
-        val recentHistory = history.takeLast(8)
-        if (recentHistory.isNotEmpty()) {
-            sb.appendLine("\nRecent Session Conversation:")
-            recentHistory.forEach { msg ->
+        sb.appendLine("\n=== PERSISTENT TODO LIST (agent_todos table; erase fulfilled IDs via completed_todo_ids) ===")
+        if (todos.isEmpty()) {
+            sb.appendLine("(All todos fulfilled / list empty)")
+        } else {
+            todos.forEach { todo ->
+                sb.appendLine(" - [id=${todo.id}] ${todo.taskText}")
+            }
+        }
+
+        sb.appendLine("\n=== EXPERIMENT LEDGER (experiment_ledger table; NEVER repeat an existing configSignature) ===")
+        if (ledger.isEmpty()) {
+            sb.appendLine("(No trials recorded yet)")
+        } else {
+            val best = ledger.find { it.status == "BEST" }
+            if (best != null) {
+                val bestAcc = String.format(Locale.US, "%.2f%%", (best.valAccuracy ?: best.finalTrainAccuracy) * 100f)
+                sb.appendLine("CURRENT BEST (#${best.id}): $bestAcc | model=${best.modelFilePath} [hid=${best.hiddenDim}, ep=${best.epochs}, lr=${best.learningRate}, bs=${best.batchSize}]")
+            }
+            ledger.take(15).forEach { e ->
+                val tr = String.format(Locale.US, "%.1f%%", e.finalTrainAccuracy * 100f)
+                val va = e.valAccuracy?.let { String.format(Locale.US, "%.1f%%", it * 100f) } ?: "N/A"
+                sb.appendLine(" * #${e.id} [${e.status}] trAcc=$tr valAcc=$va loss=${String.format(Locale.US, "%.3f", e.valLoss ?: e.finalTrainLoss)} | sig=${e.configSignature}")
+            }
+        }
+
+        val recentChat = history.takeLast(6)
+        if (recentChat.isNotEmpty()) {
+            sb.appendLine("\nRecent Chat:")
+            recentChat.forEach { msg ->
                 val roleLabel = if (msg.role == "user") "User" else "Assistant"
-                sb.appendLine("$roleLabel: ${msg.content.take(500)}")
+                sb.appendLine("$roleLabel: ${msg.content.take(360)}")
             }
         }
 
-        sb.appendLine("\nCurrent User Request:\n$userPrompt")
+        sb.appendLine("\nUser Goal:\n$userPrompt")
 
-        if (observations.isNotBlank()) {
-            sb.appendLine("\nSelectively Inspected File Contents:")
-            sb.appendLine(observations)
+        if (compactHistory.isNotEmpty()) {
+            sb.appendLine("\nCompact Action History:")
+            compactHistory.forEach { sb.appendLine(" - $it") }
         }
 
-        if (mustFinalize) {
-            sb.appendLine("\nFINAL STEP ($stepNumber/$MAX_AGENT_STEPS): Do NOT choose READ_FILES. Return WRITE_FILE, APPEND_FILE, CODE_SNIPPET, or FINAL_REPLY now.")
-        } else {
-            sb.appendLine("\nStep $stepNumber/$MAX_AGENT_STEPS: Decide the next action JSON. Only call READ_FILES if strictly needed for this exact request.")
+        if (recentObservations.isNotEmpty()) {
+            sb.appendLine("\nRecent Step Observations (rolling window):")
+            recentObservations.forEach { obs ->
+                sb.appendLine(obs)
+                sb.appendLine()
+            }
         }
+
+        sb.appendLine(
+            when {
+                mustFinalize && ranExperimentsCount > 0 && savedReportPath == null ->
+                    "FINAL STEP ($stepNumber/$MAX_AGENT_STEPS): Save the experiment report now using SAVE_REPORT."
+                mustFinalize ->
+                    "FINAL STEP ($stepNumber/$MAX_AGENT_STEPS): Return FINAL_REPLY (or SAVE_REPORT) now summarizing outcomes and fulfilling remaining todo IDs."
+                else ->
+                    "Step $stepNumber/$MAX_AGENT_STEPS: Choose the next action JSON. Explore distinct configs/datasets if improving accuracy, erase completed_todo_ids as they finish, and save a Markdown report via SAVE_REPORT before FINAL_REPLY."
+            }
+        )
         return sb.toString()
-    }
-
-    private fun normalizeRelativePath(raw: String): String {
-        var cleaned = raw.trim().replace('\\', '/')
-        if (cleaned.startsWith("/proj/")) cleaned = cleaned.removePrefix("/proj/")
-        cleaned = cleaned.trimStart('/')
-        return cleaned
-    }
-
-    private fun resolveInsideProject(project: WorkspaceProject, relPath: String): File? {
-        if (relPath.isBlank()) return null
-        val rootCanonical = project.dir.canonicalFile
-        val candidate = File(rootCanonical, relPath).canonicalFile
-        val rootPrefix = rootCanonical.path.trimEnd('/') + File.separator
-        if (candidate.path != rootCanonical.path && !candidate.path.startsWith(rootPrefix)) {
-            return null
-        }
-        return candidate
-    }
-
-    private fun readSelectiveProjectFile(project: WorkspaceProject, relPath: String): String {
-        val target = resolveInsideProject(project, relPath)
-            ?: return "[ERROR: Path '$relPath' is outside active project '${project.name}'.]"
-        if (!target.exists() || !target.isFile) {
-            return "[ERROR: File '$relPath' does not exist in '${project.name}'.]"
-        }
-
-        val lower = target.name.lowercase()
-        if (lower.endsWith(".pte") || lower.endsWith(".bin") || lower.endsWith(".pt") || lower.endsWith(".onnx")) {
-            val meta = runCatching { ExecuTorchNativeEngine.loadModelFile(target.absolutePath) }.getOrNull()
-            return if (meta != null) {
-                "Binary Model Metadata ($relPath): format=${meta.containerFormat}, trainable=${meta.isTrainable}, inputDim=${meta.inputDim}, hiddenDim=${meta.hiddenDim}, outputDim=${meta.outputDim}, layers=${meta.layers.size}, delegates=${meta.detectedDelegates.joinToString("+").ifBlank { "CPU" }}, size=${target.length()} bytes"
-            } else {
-                "[Binary model file ($relPath), ${target.length()} bytes]"
-            }
-        }
-
-        return try {
-            val lines = target.readLines()
-            if (lower.endsWith(".csv")) {
-                if (lines.size <= 45) {
-                    lines.joinToString("\n")
-                } else {
-                    val head = lines.take(25).joinToString("\n")
-                    val tail = lines.takeLast(10).joinToString("\n")
-                    "$head\n... (${lines.size - 35} middle rows omitted, total lines=${lines.size}) ...\n$tail"
-                }
-            } else {
-                val joined = lines.take(220).joinToString("\n")
-                val clipped = if (joined.length > 9000) joined.take(9000) + "\n... [truncated]" else joined
-                if (lines.size > 220) "$clipped\n... (${lines.size - 220} more lines)" else clipped
-            }
-        } catch (e: Exception) {
-            "[ERROR reading $relPath: ${e.message}]"
-        }
-    }
-
-    private fun writeConfinedFile(
-        project: WorkspaceProject,
-        relPath: String,
-        content: String,
-        appendMode: Boolean
-    ): String {
-        val normalizedRel = if (!relPath.contains('/')) {
-            val folder = workspaceManager.inferFolderForFileName(relPath)
-            "${folder.dirName}/$relPath"
-        } else {
-            relPath
-        }
-
-        val target = resolveInsideProject(project, normalizedRel)
-            ?: throw SecurityException("Refusing to write outside active project '${project.name}': $normalizedRel")
-
-        val lower = target.name.lowercase()
-        if (lower.endsWith(".pte") || lower.endsWith(".bin") || lower.endsWith(".so")) {
-            throw IllegalArgumentException("AI agent cannot directly overwrite binary container '${target.name}'.")
-        }
-
-        target.parentFile?.let { parent ->
-            if (!parent.exists()) parent.mkdirs()
-        }
-
-        if (appendMode && target.exists() && target.length() > 0L) {
-            val existingText = target.readText()
-            var payload = content.trimStart('\r', '\n')
-            if (lower.endsWith(".csv")) {
-                val existingHeader = existingText.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
-                val incomingLines = payload.lines().filter { it.isNotBlank() }
-                val strippedLines = if (existingHeader != null &&
-                    incomingLines.firstOrNull()?.trim().equals(existingHeader, ignoreCase = true)
-                ) {
-                    incomingLines.drop(1)
-                } else {
-                    incomingLines
-                }
-                payload = strippedLines.joinToString("\n")
-            }
-            if (payload.isNotBlank()) {
-                val separator = if (existingText.endsWith("\n")) "" else "\n"
-                target.writeText(existingText + separator + payload + "\n")
-            }
-        } else {
-            val normalizedText = if (content.endsWith("\n")) content else "$content\n"
-            target.writeText(normalizedText)
-        }
-
-        val projRootCanonical = project.dir.canonicalPath.trimEnd('/') + "/"
-        return target.canonicalPath.removePrefix(projRootCanonical)
     }
 }

@@ -151,6 +151,7 @@ private fun folderAccentColor(folder: WorkspaceFolder): Color {
         WorkspaceFolder.DATASETS -> EmeraldValid
         WorkspaceFolder.MODELS -> CyanVulkan
         WorkspaceFolder.CHECKPOINTS -> CyanVulkan
+        WorkspaceFolder.REPORTS -> PurpleTorch
     }
 }
 

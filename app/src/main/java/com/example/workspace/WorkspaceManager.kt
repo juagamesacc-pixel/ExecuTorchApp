@@ -21,7 +21,8 @@ enum class WorkspaceFolder(val dirName: String, val displayName: String, val def
     DATASETS("datasets", "Datasets", ".csv"),
     CONFIGS("configs", "Configs", ".json"),
     CHECKPOINTS("checkpoints", "Checkpoints", ".pte"),
-    SCRIPTS("scripts", "Scripts", ".py")
+    SCRIPTS("scripts", "Scripts", ".py"),
+    REPORTS("reports", "Reports", ".md")
 }
 
 data class WorkspaceProject(
@@ -351,6 +352,7 @@ class WorkspaceManager(private val context: Context) {
                 lower.endsWith(".ini") || lower.endsWith(".cfg") || lower.endsWith(".toml")
             WorkspaceFolder.SCRIPTS -> lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".sh")
             WorkspaceFolder.CHECKPOINTS -> false
+            WorkspaceFolder.REPORTS -> false
         }
     }
 
@@ -362,6 +364,7 @@ class WorkspaceManager(private val context: Context) {
                 com.example.engine.ModalityDatasetCodec.isAudioFileName(fileName) -> WorkspaceFolder.DATASETS
             lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
                 lower.endsWith(".toml") || lower.endsWith(".ini") || lower.endsWith(".cfg") -> WorkspaceFolder.CONFIGS
+            lower.contains("report") && lower.endsWith(".md") -> WorkspaceFolder.REPORTS
             lower.endsWith(".py") || lower.endsWith(".txt") || lower.endsWith(".md") -> WorkspaceFolder.SCRIPTS
             lower.endsWith(".pte") || lower.endsWith(".bin") ||
                 lower.endsWith(".pt") || lower.endsWith(".pth") ||
@@ -523,6 +526,9 @@ inference:
 
             lower.endsWith(".csv") || folder == WorkspaceFolder.DATASETS ->
                 "f0,f1,f2,f3,label\n0.10,0.25,0.80,0.15,0\n0.55,0.48,0.52,0.50,1\n0.88,0.91,0.12,0.85,2\n"
+
+            folder == WorkspaceFolder.REPORTS || lower.endsWith(".md") ->
+                "# Experiment Report\n\nSummary of model training, validation, and metrics.\n"
 
             else -> ""
         }
