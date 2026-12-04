@@ -1,0 +1,11 @@
+sentence,topic
+"hello world.",greetings
+"tiny neural networks learn letter by letter.",ml
+"vulkan compute accelerates neural layers.",hardware
+"predicting next tokens constructs complete phrases.",generation
+"every epoch lowers cross entropy loss.",training
+"local weights persist inside the project folder.",storage
+"small language models generate real sentences.",generation
+"mobile gpu inference runs with minimal latency.",hardware
+"clear validation benchmarks track token accuracy.",training
+"execulab trains generative models directly on device.",ml

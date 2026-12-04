@@ -109,9 +109,9 @@ public:
     }
 
     void initWeightsUnlocked(int inD, int hidD, int outD) {
-        inputDim = std::clamp(inD, 1, 64);
-        hiddenDim = std::clamp(hidD, 2, 256);
-        outputDim = std::clamp(outD, 2, 64);
+        inputDim = std::clamp(inD, 1, 512);
+        hiddenDim = std::clamp(hidD, 2, 512);
+        outputDim = std::clamp(outD, 2, 256);
 
         W1.assign(hiddenDim * inputDim, 0.0f);
         b1.assign(hiddenDim, 0.01f);
@@ -161,7 +161,7 @@ public:
             file.read(reinterpret_cast<char*>(&hidD), sizeof(int));
             file.read(reinterpret_cast<char*>(&outD), sizeof(int));
 
-            if (file.good() && inD >= 1 && inD <= 64 && hidD >= 2 && hidD <= 256 && outD >= 2 && outD <= 64) {
+            if (file.good() && inD >= 1 && inD <= 512 && hidD >= 2 && hidD <= 512 && outD >= 2 && outD <= 256) {
                 inputDim = inD;
                 hiddenDim = hidD;
                 outputDim = outD;
@@ -240,8 +240,12 @@ public:
         std::string delegate1 = useVulkan ? "Vulkan GPU" : "XNNPACK CPU";
         for (int h = 0; h < hiddenDim; ++h) {
             float sum = b1[h];
+            const float* w1Row = &W1[h * inputDim];
             for (int i = 0; i < inputDim; ++i) {
-                sum += input[i] * W1[h * inputDim + i];
+                const float xi = input[i];
+                if (xi != 0.0f) {
+                    sum += xi * w1Row[i];
+                }
             }
             hidden[h] = std::max(0.0f, sum);
         }
@@ -689,8 +693,12 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
                 std::vector<float> hidden(hidDim, 0.0f);
                 for (int h = 0; h < hidDim; ++h) {
                     float sum = g_engine.b1[h];
+                    const float* w1Row = &g_engine.W1[h * inDim];
                     for (int d = 0; d < inDim; ++d) {
-                        sum += x[d] * g_engine.W1[h * inDim + d];
+                        const float xd = x[d];
+                        if (xd != 0.0f) {
+                            sum += xd * w1Row[d];
+                        }
                     }
                     hidden[h] = std::max(0.0f, sum);
                 }
@@ -739,10 +747,15 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
 
                 for (int h = 0; h < hidDim; ++h) {
                     float reluGrad = hidden[h] > 0.0f ? 1.0f : 0.0f;
-                    float gh = dHidden[h] * reluGrad;
+                    if (reluGrad == 0.0f) continue;
+                    float gh = dHidden[h];
                     gradb1[h] += gh;
+                    float* gW1Row = &gradW1[h * inDim];
                     for (int d = 0; d < inDim; ++d) {
-                        gradW1[h * inDim + d] += gh * x[d];
+                        const float xd = x[d];
+                        if (xd != 0.0f) {
+                            gW1Row[d] += gh * xd;
+                        }
                     }
                 }
             }

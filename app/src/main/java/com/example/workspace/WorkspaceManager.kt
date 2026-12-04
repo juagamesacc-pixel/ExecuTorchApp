@@ -176,8 +176,40 @@ class WorkspaceManager(private val context: Context) {
         val existing = listProjects()
         if (existing.isEmpty()) {
             createProject("project1", seedStarterFiles = true)
+        } else {
+            val p1 = existing.find { it.name == "project1" }
+            if (p1 != null) {
+                upgradeLegacyIrisStarterIfPresent(p1.dir)
+            }
         }
         return listProjects()
+    }
+
+    private fun upgradeLegacyIrisStarterIfPresent(projDir: File) {
+        try {
+            val legacyModel = File(projDir, "models/starter_classifier.pte")
+            val legacyTrain = File(projDir, "datasets/iris_train.csv")
+            val legacyVal = File(projDir, "datasets/iris_val.csv")
+            val newModel = File(projDir, "models/charlm_generator.pte")
+            val newTrain = File(projDir, "datasets/sentences_train.csv")
+
+            if ((legacyModel.exists() || legacyTrain.exists()) && !newModel.exists() && !newTrain.exists()) {
+                legacyModel.delete()
+                legacyTrain.delete()
+                legacyVal.delete()
+                File(projDir, "datasets/iris_train_norm.csv").delete()
+                File(projDir, "configs/pipeline_config.json").delete()
+                File(projDir, "scripts/export_vulkan.py").delete()
+                File(projDir, "scripts/preprocess_data.py").delete()
+                File(projDir, "help.md").delete()
+
+                ensureProjectSubfolders(projDir)
+                seedAssetsIntoProject(projDir)
+                Log.i(TAG, "Replaced built-in Iris starter in project1 with CharLM generative project")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Legacy project1 upgrade warning: ${e.message}")
+        }
     }
 
     fun listProjects(): List<WorkspaceProject> {
@@ -401,37 +433,37 @@ import torch.nn as nn
 from executorch.exir import to_edge_transform_and_lower
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
 
-class CustomModel(nn.Module):
-    def __init__(self, in_features=4, hidden=16, num_classes=3):
+class CharLMNet(nn.Module):
+    def __init__(self, context_vocab_dim=120, hidden_dim=64, vocab_size=30):
         super().__init__()
-        self.linear1 = nn.Linear(in_features, hidden)
+        self.linear1 = nn.Linear(context_vocab_dim, hidden_dim)
         self.relu = nn.ReLU()
-        self.linear2 = nn.Linear(hidden, num_classes)
+        self.linear2 = nn.Linear(hidden_dim, vocab_size)
 
     def forward(self, x):
         return self.linear2(self.relu(self.linear1(x)))
 
 if __name__ == "__main__":
-    model = CustomModel().eval()
-    exported = torch.export.export(model, (torch.randn(1, 4),))
+    model = CharLMNet().eval()
+    exported = torch.export.export(model, (torch.randn(1, 120),))
     edge = to_edge_transform_and_lower(exported, partitioner=[VulkanPartitioner()])
-    print("Model lowered for Vulkan successfully")
+    print("Generative CharLM lowered for Vulkan successfully")
 """.trimIndent()
 
             lower.endsWith(".json") -> """
 {
-  "project_name": "custom_pipeline",
+  "project_name": "custom_charlm_pipeline",
   "model": {
-    "architecture": "MLPClassifier",
-    "input_dim": 4,
-    "hidden_dim": 16,
-    "output_dim": 3,
+    "architecture": "CharLMGenerator",
+    "input_dim": 120,
+    "hidden_dim": 64,
+    "output_dim": 30,
     "target_backend": "vulkan"
   },
   "training": {
-    "epochs": 25,
+    "epochs": 35,
     "batch_size": 16,
-    "learning_rate": 0.05
+    "learning_rate": 0.08
   },
   "remote_export": {
     "host": "http://10.0.2.2:8000"
@@ -440,21 +472,21 @@ if __name__ == "__main__":
 """.trimIndent()
 
             lower.endsWith(".yaml") || lower.endsWith(".yml") -> """
-project_name: custom_pipeline
+project_name: custom_charlm_pipeline
 model:
-  architecture: MLPClassifier
-  input_dim: 4
-  hidden_dim: 16
-  output_dim: 3
+  architecture: CharLMGenerator
+  input_dim: 120
+  hidden_dim: 64
+  output_dim: 30
   target_backend: vulkan
 training:
-  epochs: 25
+  epochs: 35
   batch_size: 16
-  learning_rate: 0.05
+  learning_rate: 0.08
 """.trimIndent()
 
             lower.endsWith(".csv") || folder == WorkspaceFolder.DATASETS ->
-                "f0,f1,f2,f3,label\n5.1,3.5,1.4,0.2,0\n5.9,3.0,4.2,1.5,1\n6.5,3.0,5.5,1.8,2\n"
+                "sentence,topic\n\"hello world.\",greetings\n\"on device generative models learn fast.\",ml\n\"tiny neural layers predict letter by letter.\",ml\n"
 
             else -> ""
         }

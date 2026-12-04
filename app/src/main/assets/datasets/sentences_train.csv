@@ -1,0 +1,41 @@
+sentence,topic
+"hello world.",greetings
+"hello execulab generative engine.",greetings
+"tiny neural networks learn letter by letter.",ml
+"on device models train directly on android.",ml
+"vulkan compute accelerates matrix multiplications.",hardware
+"xnnpack cpu executes portable graphs smoothly.",hardware
+"python scripts prepare sentences into windows.",code
+"sliding context windows predict the next character.",ml
+"each letter emerges from learned hidden states.",ml
+"character generation builds words step by step.",ml
+"every epoch lowers cross entropy training loss.",training
+"momentum gradient descent updates layer weights.",training
+"save checkpoints after every successful training run.",training
+"local weights persist inside the project folder.",storage
+"short path aliases keep scripts clean and portable.",storage
+"pytorch export lowers neural layers to executorch.",export
+"mobile gpu inference runs with minimal latency.",hardware
+"the quick brown fox jumps over the lazy dog.",corpus
+"small language models generate coherent sentences.",ml
+"good clean sentences improve character accuracy.",training
+"autoregessive decoding samples one letter at a time.",generation
+"temperature scaling balances creativity and accuracy.",generation
+"greedy decoding picks the highest probability token.",generation
+"hello tiny generative model running on mobile.",greetings
+"neural layers transform one hot vectors cleanly.",ml
+"each character token maps into thirty probabilities.",ml
+"compact weights fit easily inside device memory.",hardware
+"train on custom sentences inside any isolated project.",storage
+"predicting next tokens constructs complete phrases.",generation
+"step by step sampling reveals emerging structure.",generation
+"clear validation benchmarks track perplexity cleanly.",training
+"relu activations introduce non linear expressiveness.",ml
+"softmax converts raw logits into letter likelihoods.",ml
+"execulab turns mobile phones into training labs.",ml
+"write a prompt seed and watch letters stream live.",generation
+"clean datasets produce steady convergence curves.",training
+"hidden units capture common english letter patterns.",ml
+"frequent bigrams like th and er converge very fast.",ml
+"longer training improves spelling across every word.",training
+"simple architectures can still generate real text.",generation

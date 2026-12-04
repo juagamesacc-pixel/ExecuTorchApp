@@ -1,11 +1,11 @@
 """
-ExecuLab: PyTorch -> ExecuTorch Vulkan AOT Export Pipeline
-This script defines a compact neural network and lowers it into a .pte binary
-targeting the Vulkan GPU backend with automatic XNNPACK fallback.
+ExecuLab: PyTorch -> ExecuTorch CharLM Sentence Generator Export Pipeline
+Defines a character-level generative neural network taking 4-char one-hot
+context windows (4 x 30 = 120 dims) and predicting probabilities over the next
+character token (30 dims: space, a-z, '.', ',', newline).
 """
 
 import sys
-import os
 
 try:
     import torch
@@ -17,39 +17,35 @@ except ImportError:
     TORCH_AVAILABLE = False
 
 
-class CompactClassifier(nn.Module if TORCH_AVAILABLE else object):
-    def __init__(self, in_features=4, hidden=16, num_classes=3):
+class CharLMGenerator(nn.Module if TORCH_AVAILABLE else object):
+    def __init__(self, context_vocab_dim=120, hidden_dim=64, vocab_size=30):
         if TORCH_AVAILABLE:
             super().__init__()
-            self.linear1 = nn.Linear(in_features, hidden)
+            self.linear1 = nn.Linear(context_vocab_dim, hidden_dim)
             self.relu = nn.ReLU()
-            self.linear2 = nn.Linear(hidden, num_classes)
-        self.in_features = in_features
-        self.hidden = hidden
-        self.num_classes = num_classes
+            self.linear2 = nn.Linear(hidden_dim, vocab_size)
+        self.context_vocab_dim = context_vocab_dim
+        self.hidden_dim = hidden_dim
+        self.vocab_size = vocab_size
 
     def forward(self, x):
         if TORCH_AVAILABLE:
-            x = self.linear1(x)
-            x = self.relu(x)
-            x = self.linear2(x)
-            return x
+            h = self.relu(self.linear1(x))
+            return self.linear2(h)
         return x
 
 
-def export_model(output_path="starter_classifier.pte", backend="vulkan"):
-    print(f"[ExecuLab] Starting export pipeline targeting {backend.upper()}...")
-    
+def export_model(output_path="charlm_generator.pte", backend="vulkan"):
+    print(f"[ExecuLab] Exporting CharLMGenerator [120 -> 64 -> 30] for {backend.upper()}...")
+
     if not TORCH_AVAILABLE:
-        print("[ExecuLab] Notice: Host PyTorch/ExecuTorch runtime needed for binary compilation.")
-        print("[ExecuLab] Sending export script to configured Remote Export Bridge...")
+        print("[ExecuLab] Host PyTorch/ExecuTorch runtime unavailable; routing to Remote Bridge / Local ET12 builder...")
         return False
 
-    model = CompactClassifier()
-    model.eval()
+    model = CharLMGenerator().eval()
+    example_input = (torch.randn(1, 120),)
 
-    example_input = (torch.randn(1, 4),)
-    print("[ExecuLab] Running torch.export.export()...")
+    print("[ExecuLab] Tracing forward graph with torch.export.export()...")
     exported_program = torch.export.export(model, example_input)
 
     print("[ExecuLab] Lowering with VulkanPartitioner...")
@@ -59,15 +55,14 @@ def export_model(output_path="starter_classifier.pte", backend="vulkan"):
         partitioner=[partitioner] if backend == "vulkan" else []
     )
 
-    print(f"[ExecuLab] Serializing ExecuTorch program to {output_path}...")
     with open(output_path, "wb") as f:
         f.write(edge_program.buffer)
 
-    print(f"[ExecuLab] Successfully exported {output_path} ({len(edge_program.buffer)} bytes).")
+    print(f"[ExecuLab] Serialized {output_path} ({len(edge_program.buffer)} bytes).")
     return True
 
 
 if __name__ == "__main__":
-    out_file = sys.argv[1] if len(sys.argv) > 1 else "output_model.pte"
+    out_file = sys.argv[1] if len(sys.argv) > 1 else "../models/charlm_generator.pte"
     target = sys.argv[2] if len(sys.argv) > 2 else "vulkan"
     export_model(out_file, target)

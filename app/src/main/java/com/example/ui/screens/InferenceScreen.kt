@@ -41,10 +41,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -54,6 +56,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -70,12 +74,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.engine.CharSequenceCodec
 import com.example.ui.ExecuLabUiState
 import com.example.ui.InferenceInputMode
 import com.example.ui.InspectorSheetType
@@ -105,6 +114,12 @@ fun InferenceScreen(
     uiState: ExecuLabUiState,
     onSelectModel: (WorkspaceFile) -> Unit,
     onSetInputMode: (InferenceInputMode) -> Unit,
+    onUpdatePromptSeed: (String) -> Unit,
+    onSetTemperature: (Float) -> Unit,
+    onSetMaxChars: (Int) -> Unit,
+    onStartTextGeneration: () -> Unit,
+    onStepTextGeneration: () -> Unit,
+    onStopTextGeneration: () -> Unit,
     onUpdateManualInput: (Int, Float) -> Unit,
     onRunManualInference: () -> Unit,
     onRunBatchInference: (WorkspaceFile) -> Unit,
@@ -303,20 +318,21 @@ fun InferenceScreen(
 
         // Input Mode Switcher
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             InferenceInputMode.values().forEach { mode ->
                 val isSelected = uiState.inputMode == mode
                 Box(
                     modifier = Modifier
-                        .weight(1f)
                         .defaultMinSize(minHeight = 44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSelected) CyanVulkan else ObsidianElevated)
                         .border(1.dp, if (isSelected) CyanVulkan else ObsidianBorder, RoundedCornerShape(8.dp))
                         .clickable { onSetInputMode(mode) }
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                        .padding(vertical = 8.dp, horizontal = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -342,6 +358,255 @@ fun InferenceScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 when (uiState.inputMode) {
+                    InferenceInputMode.TEXT_GENERATE -> {
+                        val ctxLen = CharSequenceCodec.contextLengthFor(uiState.inspectedBinaryMetadata)
+                        val isCharModel = CharSequenceCodec.isGenerativeCharModel(uiState.inspectedBinaryMetadata)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "LETTER-BY-LETTER GENERATOR",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                                color = CyanVulkan
+                            )
+                            Text(
+                                text = "Ctx $ctxLen • ${uiState.generatedCharsCount} chars",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldValid
+                            )
+                        }
+
+                        if (!isCharModel && uiState.inspectedBinaryMetadata != null) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Loaded model outputs ${uiState.inspectedBinaryMetadata.outputDim} dims (CharLM expects ${CharSequenceCodec.VOCAB_SIZE}).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberXNNPACK
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        OutlinedTextField(
+                            value = uiState.textPromptSeed,
+                            onValueChange = onUpdatePromptSeed,
+                            label = { Text("Prompt Seed", style = MaterialTheme.typography.labelSmall) },
+                            placeholder = { Text("Type starter letters e.g. tiny neural ", color = TextMuted) },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = CyanVulkan,
+                                unfocusedBorderColor = ObsidianBorder,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                                cursorColor = CyanVulkan,
+                                focusedLabelColor = CyanVulkan,
+                                unfocusedLabelColor = TextMuted
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("text_prompt_seed_input")
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "tiny neural ",
+                                "hello ",
+                                "vulkan ",
+                                "the quick ",
+                                "execulab "
+                            ).forEach { seedPreset ->
+                                val isSame = uiState.textPromptSeed == seedPreset
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 32.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSame) CyanVulkan.copy(alpha = 0.16f) else ObsidianVoid)
+                                        .border(1.dp, if (isSame) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
+                                        .clickable { onUpdatePromptSeed(seedPreset) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "\"${seedPreset.trim()}\"",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CyanVulkan
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(text = "Temp", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf(0.0f to "0.0", 0.25f to "0.25", 0.65f to "0.65").forEach { (tempVal, lbl) ->
+                                        val isSel = abs(uiState.generationTemperature - tempVal) < 0.02f
+                                        Box(
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 30.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                                .clickable { onSetTemperature(tempVal) }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = lbl,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isSel) ObsidianVoid else TextPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(text = "Max Letters", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf(48, 72, 120).forEach { lenOpt ->
+                                        val isSel = uiState.generationMaxChars == lenOpt
+                                        Box(
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 30.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                                .clickable { onSetMaxChars(lenOpt) }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "$lenOpt",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isSel) ObsidianVoid else TextPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (!uiState.isGeneratingText) {
+                                Button(
+                                    onClick = onStartTextGeneration,
+                                    enabled = isCharModel && !uiState.isTraining,
+                                    colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .testTag("start_generation_button")
+                                        .weight(1.4f)
+                                        .height(48.dp)
+                                ) {
+                                    Icon(Icons.Default.AutoAwesome, contentDescription = "Generate", modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Generate Letters", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                }
+                            } else {
+                                Button(
+                                    onClick = onStopTextGeneration,
+                                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert, contentColor = TextPrimary),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .testTag("stop_generation_button")
+                                        .weight(1.4f)
+                                        .height(48.dp)
+                                ) {
+                                    Icon(Icons.Default.Stop, contentDescription = "Stop Generation", modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Stop", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                }
+                            }
+
+                            Button(
+                                onClick = onStepTextGeneration,
+                                enabled = isCharModel && !uiState.isGeneratingText && !uiState.isTraining,
+                                colors = ButtonDefaults.buttonColors(containerColor = ObsidianElevated, contentColor = EmeraldValid),
+                                border = BorderStroke(1.dp, EmeraldValid.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .testTag("step_generation_button")
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Text("+1 Letter", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 96.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianVoid)
+                                .border(
+                                    1.dp,
+                                    if (uiState.isGeneratingText) CyanVulkan else ObsidianBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(12.dp)
+                        ) {
+                            if (uiState.generatedTextOutput.isEmpty()) {
+                                Column {
+                                    Text(
+                                        text = buildAnnotatedString {
+                                            withStyle(SpanStyle(color = TextSecondary)) { append(uiState.textPromptSeed) }
+                                            withStyle(SpanStyle(color = CyanVulkan)) { append("▌") }
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = "Tap 'Generate Letters' to autoregressively emit tokens from CharLM (train sentences_train.csv in Train & Test first for fluent sentences).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = buildAnnotatedString {
+                                        withStyle(SpanStyle(color = TextSecondary)) { append(uiState.textPromptSeed) }
+                                        withStyle(SpanStyle(color = EmeraldValid, fontWeight = FontWeight.SemiBold)) {
+                                            append(uiState.generatedTextOutput)
+                                        }
+                                        if (uiState.isGeneratingText) {
+                                            withStyle(SpanStyle(color = CyanVulkan)) { append("▌") }
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        lineHeight = 20.sp
+                                    ),
+                                    modifier = Modifier.testTag("generated_text_stream_output")
+                                )
+                            }
+                        }
+                    }
+
                     InferenceInputMode.MANUAL -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -368,52 +633,24 @@ fun InferenceScreen(
                             }
                         }
 
-                        if (uiState.manualInputs.size == 4) {
-                            Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                            // Iris 4-feature preset chips
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                listOf(
-                                    "Iris Setosa" to listOf(5.1f, 3.5f, 1.4f, 0.2f),
-                                    "Versicolor" to listOf(5.9f, 2.8f, 4.2f, 1.3f),
-                                    "Virginica" to listOf(6.5f, 3.0f, 5.5f, 1.8f)
-                                ).forEach { (name, vals) ->
-                                    Box(
-                                        modifier = Modifier
-                                            .defaultMinSize(minHeight = 34.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(ObsidianVoid)
-                                            .border(1.dp, ObsidianBorder, RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                vals.forEachIndexed { idx, v -> onUpdateManualInput(idx, v) }
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(text = name, style = MaterialTheme.typography.labelSmall, color = CyanVulkan)
-                                    }
-                                }
-                            }
+                        if (uiState.manualInputs.size > 16) {
+                            Text(
+                                text = "Showing first 16 of ${uiState.manualInputs.size} tensor features (use Text Gen tab for character prompts).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        val labels = if (uiState.manualInputs.size == 4) {
-                            listOf("Sepal Length", "Sepal Width", "Petal Length", "Petal Width")
-                        } else {
-                            emptyList()
-                        }
-                        uiState.manualInputs.forEachIndexed { idx, value ->
-                            val label = labels.getOrNull(idx) ?: "Feature $idx"
+                        uiState.manualInputs.take(16).forEachIndexed { idx, value ->
                             Column(modifier = Modifier.padding(vertical = 2.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(text = label, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                    Text(text = "Feature $idx", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                                     Text(
                                         text = String.format(Locale.US, "%.2f", value),
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
@@ -421,9 +658,9 @@ fun InferenceScreen(
                                     )
                                 }
                                 Slider(
-                                    value = value,
+                                    value = value.coerceIn(0f, 1.0f),
                                     onValueChange = { onUpdateManualInput(idx, it) },
-                                    valueRange = 0.0f..8.0f,
+                                    valueRange = 0.0f..1.0f,
                                     colors = SliderDefaults.colors(
                                         thumbColor = CyanVulkan,
                                         activeTrackColor = CyanVulkan,
@@ -465,14 +702,15 @@ fun InferenceScreen(
 
                             if (uiState.batchResults.isEmpty()) {
                                 Text(
-                                    text = "Tap 'Run Batch' to profile all rows in ${valDataset.name} through the native runtime.",
+                                    text = "Tap 'Run Batch' to profile rows/windows in ${valDataset.name} through the native runtime.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextMuted
                                 )
                             } else {
                                 val avgLat = uiState.batchResults.map { it.latencyMs }.average().toFloat()
+                                val isCharBatch = uiState.inspectedBinaryMetadata?.outputDim == CharSequenceCodec.VOCAB_SIZE
                                 Text(
-                                    text = "${uiState.batchResults.size} rows evaluated • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms/sample",
+                                    text = "${uiState.batchResults.size} windows evaluated • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms/sample",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EmeraldValid
                                 )
@@ -484,6 +722,16 @@ fun InferenceScreen(
                                         .verticalScroll(rememberScrollState())
                                 ) {
                                     uiState.batchResults.take(25).forEach { row ->
+                                        val featSummary = if (row.features.size > 4) {
+                                            "[${row.features.take(4).joinToString(", ") { String.format(Locale.US, "%.1f", it) }}, …(${row.features.size}d)]"
+                                        } else {
+                                            "[${row.features.joinToString(", ") { String.format(Locale.US, "%.1f", it) }}]"
+                                        }
+                                        val predLabel = if (isCharBatch) {
+                                            "${CharSequenceCodec.displayToken(row.predictedClass)} (${(row.confidence * 100).toInt()}%)"
+                                        } else {
+                                            "C${row.predictedClass} (${(row.confidence * 100).toInt()}%)"
+                                        }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -493,12 +741,12 @@ fun InferenceScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(
-                                                text = "#${row.index}: [${row.features.joinToString(", ") { String.format(Locale.US, "%.1f", it) }}]",
+                                                text = "#${row.index}: $featSummary",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = TextPrimary
                                             )
                                             Text(
-                                                text = "C${row.predictedClass} (${(row.confidence * 100).toInt()}%)",
+                                                text = predLabel,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = EmeraldValid
                                             )
@@ -697,9 +945,13 @@ fun InferenceScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    val isCharVocab = out.probabilities.size == CharSequenceCodec.VOCAB_SIZE
                     val predictedClassIdx = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
-                    val classNames = listOf("Iris-Setosa (Class 0)", "Iris-Versicolor (Class 1)", "Iris-Virginica (Class 2)")
-                    val className = classNames.getOrNull(predictedClassIdx) ?: "Class $predictedClassIdx"
+                    val headlineValue = if (isCharVocab) {
+                        CharSequenceCodec.displayToken(predictedClassIdx)
+                    } else {
+                        "Class $predictedClassIdx"
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -707,9 +959,13 @@ fun InferenceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column {
-                            Text(text = "PREDICTED OUTPUT", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                             Text(
-                                text = className,
+                                text = if (isCharVocab) "NEXT CHARACTER PREDICTION" else "PREDICTED OUTPUT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                            Text(
+                                text = headlineValue,
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 color = EmeraldValid
                             )
@@ -747,11 +1003,21 @@ fun InferenceScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Text(text = "Softmax Probability Distribution", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    Text(
+                        text = if (isCharVocab) "Top-6 Next-Character Probabilities" else "Softmax Probability Distribution",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    out.probabilities.forEachIndexed { idx, prob ->
-                        val name = classNames.getOrNull(idx) ?: "Class $idx"
+                    val itemsToShow: List<Pair<Int, Float>> = if (isCharVocab) {
+                        CharSequenceCodec.topTokenCandidates(out.probabilities, topK = 6)
+                    } else {
+                        out.probabilities.indices.take(8).map { idx -> idx to out.probabilities[idx] }
+                    }
+
+                    itemsToShow.forEach { (idx, prob) ->
+                        val name = if (isCharVocab) CharSequenceCodec.displayToken(idx) else "Class $idx"
                         val animatedProb by animateFloatAsState(targetValue = prob, label = "prob_bar")
                         Column(modifier = Modifier.padding(vertical = 3.dp)) {
                             Row(

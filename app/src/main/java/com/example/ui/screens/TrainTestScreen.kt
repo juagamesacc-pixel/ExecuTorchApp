@@ -185,7 +185,7 @@ fun TrainTestScreen(
                         Text(text = "Epochs", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(10, 25, 50).forEach { ep ->
+                            listOf(10, 25, 35, 50).forEach { ep ->
                                 val isSel = uiState.epochs == ep
                                 Box(
                                     modifier = Modifier
@@ -206,7 +206,7 @@ fun TrainTestScreen(
                         Text(text = "LR", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(0.01f, 0.05f, 0.1f).forEach { lr ->
+                            listOf(0.01f, 0.05f, 0.08f, 0.1f).forEach { lr ->
                                 val isSel = uiState.learningRate == lr
                                 Box(
                                     modifier = Modifier

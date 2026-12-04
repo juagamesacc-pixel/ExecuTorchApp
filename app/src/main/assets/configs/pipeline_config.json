@@ -1,23 +1,25 @@
 {
-  "project_name": "iris_vulkan_classifier",
+  "project_name": "charlm_sentence_gen",
   "version": "1.0.0",
   "model": {
-    "architecture": "MLPClassifier",
-    "input_dim": 4,
-    "hidden_dim": 16,
-    "output_dim": 3,
+    "architecture": "CharLMGenerator",
+    "context_chars": 4,
+    "vocab_size": 30,
+    "input_dim": 120,
+    "hidden_dim": 64,
+    "output_dim": 30,
     "activation": "relu",
     "target_backend": "vulkan",
     "fallback_backend": "xnnpack"
   },
   "training": {
-    "epochs": 30,
+    "epochs": 35,
     "batch_size": 16,
-    "learning_rate": 0.05,
+    "learning_rate": 0.08,
     "momentum": 0.9,
     "optimizer": "SGD",
     "loss_function": "cross_entropy",
-    "save_checkpoint_interval": 5
+    "save_checkpoint_interval": 10
   },
   "remote_export": {
     "host": "http://10.0.2.2:8000",

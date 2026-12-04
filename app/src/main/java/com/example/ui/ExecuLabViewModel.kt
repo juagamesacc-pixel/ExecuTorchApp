@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.engine.CharSequenceCodec
 import com.example.engine.EpochProgressCallback
 import com.example.engine.ExecuTorchNativeEngine
 import com.example.engine.HardwareTelemetry
@@ -28,10 +29,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -54,6 +57,7 @@ enum class InspectorSheetType {
 }
 
 enum class InferenceInputMode(val label: String) {
+    TEXT_GENERATE("Text Gen"),
     MANUAL("Manual Tensor"),
     CSV_BATCH("CSV Batch"),
     CAMERA("Live Camera"),
@@ -124,15 +128,21 @@ data class ExecuLabUiState(
     val selectedTrainingModel: WorkspaceFile? = null,
     val selectedDataset: WorkspaceFile? = null,
     val selectedValDataset: WorkspaceFile? = null,
-    val epochs: Int = 25,
-    val learningRate: Float = 0.05f,
+    val epochs: Int = 35,
+    val learningRate: Float = 0.08f,
     val batchSize: Int = 16,
     val isTraining: Boolean = false,
     val epochMetrics: List<EpochMetric> = emptyList(),
     val validationSummary: ValidationSummary? = null,
     val selectedInferenceModel: WorkspaceFile? = null,
-    val inputMode: InferenceInputMode = InferenceInputMode.MANUAL,
-    val manualInputs: List<Float> = listOf(5.1f, 3.5f, 1.4f, 0.2f),
+    val inputMode: InferenceInputMode = InferenceInputMode.TEXT_GENERATE,
+    val manualInputs: List<Float> = List(120) { 0.0f },
+    val textPromptSeed: String = "tiny neural ",
+    val generatedTextOutput: String = "",
+    val generationTemperature: Float = 0.25f,
+    val generationMaxChars: Int = 72,
+    val isGeneratingText: Boolean = false,
+    val generatedCharsCount: Int = 0,
     val inferenceOutput: InferenceOutput? = null,
     val batchResults: List<BatchResultRow> = emptyList(),
     val isBatchEvaluating: Boolean = false,
@@ -161,7 +171,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     private val chatRepository = ProjectChatRepository(application)
     private val aiAgent = ExecuLabAiAgent(workspaceManager, aiProviderStore)
     private var agentJob: Job? = null
+    private var generationJob: Job? = null
     private var lastSubmittedPrompt: String? = null
+    @Volatile
+    private var loadedNativeModelPath: String? = null
+
+    private fun loadNativeModelTracked(model: WorkspaceFile): ModelMetadata {
+        val path = model.file.absolutePath
+        loadedNativeModelPath = path
+        return ExecuTorchNativeEngine.loadModelFile(path)
+    }
+
+    private fun ensureNativeModelLoaded(model: WorkspaceFile): ModelMetadata {
+        val path = model.file.absolutePath
+        val cached = _uiState.value.inspectedBinaryMetadata
+        if (loadedNativeModelPath == path && cached != null) {
+            return cached
+        }
+        return loadNativeModelTracked(model)
+    }
 
     private val _uiState = MutableStateFlow(ExecuLabUiState())
     val uiState: StateFlow<ExecuLabUiState> = _uiState.asStateFlow()
@@ -372,9 +400,12 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         workspaceManager.ensureProjectSubfolders(project.dir)
         prefs.edit().putString("last_active_project", project.name).apply()
 
-        // Completely reset native runtime state & cancel any previous project AI task
+        // Completely reset native runtime state & cancel any previous project AI/generation tasks
         agentJob?.cancel()
         agentJob = null
+        generationJob?.cancel()
+        generationJob = null
+        loadedNativeModelPath = null
         ExecuTorchNativeEngine.reset()
 
         val sessions = chatRepository.switchProjectDb(project)
@@ -402,9 +433,13 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             allModels.firstOrNull()
         }
 
-        val defaultMeta = defaultModel?.let { ExecuTorchNativeEngine.loadModelFile(it.file.absolutePath) }
+        val defaultMeta = defaultModel?.let { loadNativeModelTracked(it) }
         val inspectedMeta = if (chosenFile?.isBinary == true) {
-            ExecuTorchNativeEngine.loadModelFile(chosenFile.file.absolutePath)
+            if (defaultModel?.file?.absolutePath == chosenFile.file.absolutePath && defaultMeta != null) {
+                defaultMeta
+            } else {
+                loadNativeModelTracked(chosenFile)
+            }
         } else {
             null
         }
@@ -415,6 +450,13 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             datasets.firstOrNull { it.name.contains("train", ignoreCase = true) } ?: datasets.firstOrNull()
         }
         val valDataset = datasets.firstOrNull { it.name.contains("val", ignoreCase = true) } ?: datasets.lastOrNull()
+
+        val defaultInputDim = defaultMeta?.inputDim ?: 120
+        val defaultInputMode = if (CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
+            InferenceInputMode.TEXT_GENERATE
+        } else {
+            InferenceInputMode.MANUAL
+        }
 
         _uiState.update { state ->
             state.copy(
@@ -437,7 +479,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 selectedInferenceModel = defaultModel,
                 selectedDataset = trainDataset,
                 selectedValDataset = valDataset,
-                manualInputs = resizedManualInputs(state.manualInputs, defaultMeta?.inputDim ?: 4),
+                inputMode = defaultInputMode,
+                manualInputs = resizedManualInputs(emptyList(), defaultInputDim),
+                generatedTextOutput = "",
+                isGeneratingText = false,
+                generatedCharsCount = 0,
                 isTraining = false,
                 epochMetrics = emptyList(),
                 validationSummary = null,
@@ -459,7 +505,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
 
         if (defaultModel != null) {
-            runManualInference()
+            if (CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
+                previewNextCharForSeed()
+            } else {
+                runManualInference()
+            }
         }
     }
 
@@ -678,10 +728,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun resizedManualInputs(existing: List<Float>, targetDim: Int): List<Float> {
-        val safeDim = targetDim.coerceIn(1, 64)
+        val safeDim = targetDim.coerceIn(1, 512)
         if (existing.size == safeDim) return existing
-        if (safeDim == 4) return listOf(5.1f, 3.5f, 1.4f, 0.2f)
-        return List(safeDim) { idx -> existing.getOrElse(idx) { 0.5f } }
+        if (safeDim >= CharSequenceCodec.VOCAB_SIZE && safeDim % CharSequenceCodec.VOCAB_SIZE == 0) {
+            val seed = _uiState.value.textPromptSeed.ifEmpty { "tiny" }
+            val encoded = CharSequenceCodec.encodeContextWindow(seed, safeDim / CharSequenceCodec.VOCAB_SIZE)
+            return encoded.toList()
+        }
+        return List(safeDim) { idx -> existing.getOrElse(idx) { 0.25f } }
     }
 
     fun expandPathConstantsInEditor() {
@@ -730,9 +784,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
             val hasArchDims = modelObj != null &&
                 (modelObj.has("input_dim") || modelObj.has("hidden_dim") || modelObj.has("output_dim"))
-            val cfgInDim = modelObj?.optInt("input_dim", 4)?.coerceIn(1, 64) ?: 4
-            val cfgHidDim = modelObj?.optInt("hidden_dim", 16)?.coerceIn(2, 256) ?: 16
-            val cfgOutDim = modelObj?.optInt("output_dim", 3)?.coerceIn(2, 64) ?: 3
+            val cfgInDim = modelObj?.optInt("input_dim", 120)?.coerceIn(1, 512) ?: 120
+            val cfgHidDim = modelObj?.optInt("hidden_dim", 64)?.coerceIn(2, 512) ?: 64
+            val cfgOutDim = modelObj?.optInt("output_dim", 30)?.coerceIn(2, 256) ?: 30
             val baseModelName = obj.optString("project_name", "configured")
                 .trim()
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -1063,7 +1117,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
         _uiState.update { it.copy(selectedTrainingModel = file) }
         viewModelScope.launch(Dispatchers.IO) {
-            val meta = ExecuTorchNativeEngine.loadModelFile(file.file.absolutePath)
+            val meta = loadNativeModelTracked(file)
             _uiState.update { state ->
                 state.copy(
                     inspectedBinaryMetadata = meta,
@@ -1089,6 +1143,28 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(selectedValDataset = file) }
     }
 
+    private fun resolveDatasetFileForEngine(
+        project: WorkspaceProject,
+        sourceDataset: WorkspaceFile,
+        meta: ModelMetadata?
+    ): File? {
+        val expectedInDim = (meta?.inputDim ?: 120).coerceIn(1, 512)
+        if (CharSequenceCodec.isGenerativeCharModel(meta) &&
+            CharSequenceCodec.isSentenceTextFile(sourceDataset.file, expectedInDim)
+        ) {
+            val ctxLen = CharSequenceCodec.contextLengthFor(meta)
+            val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
+            val encodedFile = File(cacheDir, "encoded_${sourceDataset.file.nameWithoutExtension}_ctx$ctxLen.csv")
+            val count = CharSequenceCodec.encodeSentenceDatasetToCsv(
+                sourceFile = sourceDataset.file,
+                destNumericCsv = encodedFile,
+                contextLen = ctxLen
+            )
+            return if (count > 0) encodedFile else null
+        }
+        return sourceDataset.file
+    }
+
     fun startTraining() {
         if (_uiState.value.isTraining) return
         val project = _uiState.value.activeProject ?: return
@@ -1102,8 +1178,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
         if (model.projectName != project.name || dataset.projectName != project.name) return
 
+        generationJob?.cancel()
+        generationJob = null
         _uiState.update {
             it.copy(
+                isGeneratingText = false,
                 isTraining = true,
                 epochMetrics = emptyList(),
                 validationSummary = null,
@@ -1112,13 +1191,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val meta = ExecuTorchNativeEngine.loadModelFile(model.file.absolutePath)
+            val meta = loadNativeModelTracked(model)
             if (!meta.isTrainable) {
                 _uiState.update {
                     it.copy(
                         isTraining = false,
                         inspectedBinaryMetadata = meta,
                         notificationMessage = "'${model.name}' is an inference-only FlatBuffer .pte. Select or export an ET12 trainable model."
+                    )
+                }
+                return@launch
+            }
+
+            val resolvedDatasetFile = resolveDatasetFileForEngine(project, dataset, meta)
+            if (resolvedDatasetFile == null) {
+                _uiState.update {
+                    it.copy(
+                        isTraining = false,
+                        inspectedBinaryMetadata = meta,
+                        notificationMessage = "No valid sentences found in ${dataset.name}"
                     )
                 }
                 return@launch
@@ -1137,7 +1228,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             }
 
             val ok = ExecuTorchNativeEngine.train(
-                datasetPath = dataset.file.absolutePath,
+                datasetPath = resolvedDatasetFile.absolutePath,
                 epochs = _uiState.value.epochs,
                 learningRate = _uiState.value.learningRate,
                 batchSize = _uiState.value.batchSize,
@@ -1157,7 +1248,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            val refreshedMeta = ExecuTorchNativeEngine.loadModelFile(model.file.absolutePath)
+            val refreshedMeta = loadNativeModelTracked(model)
             refreshModelAndDatasetLists()
             refreshCrossProjectIndex()
 
@@ -1175,9 +1266,13 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     notificationMessage = when {
                         ok && persisted -> "Trained & saved weights to ${model.name}!"
                         ok -> "Training completed in ${project.name}!"
-                        else -> "Training failed: CSV needs ${meta.inputDim}+1 columns"
+                        else -> "Training failed: dataset incompatible with ${meta.inputDim}+1 tensor shape"
                     }
                 )
+            }
+
+            if (ok && CharSequenceCodec.isGenerativeCharModel(refreshedMeta)) {
+                previewNextCharForSeed()
             }
         }
     }
@@ -1219,18 +1314,18 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch(Dispatchers.IO) {
             val loadedMeta = if (model != null && !_uiState.value.isTraining) {
-                if (_uiState.value.epochMetrics.isEmpty()) {
-                    ExecuTorchNativeEngine.loadModelFile(model.file.absolutePath)
-                } else {
-                    _uiState.value.inspectedBinaryMetadata
-                }
+                ensureNativeModelLoaded(model)
             } else {
                 _uiState.value.inspectedBinaryMetadata
             }
 
-            val expectedInDim = (loadedMeta?.inputDim ?: 4).coerceIn(1, 64)
-            val lines = valDataset.file.readLines().filter { it.isNotBlank() }
-            if (lines.isEmpty()) return@launch
+            val expectedInDim = (loadedMeta?.inputDim ?: 120).coerceIn(1, 512)
+            val resolvedFile = resolveDatasetFileForEngine(project, valDataset, loadedMeta)
+            val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
+            if (lines.isEmpty()) {
+                _uiState.update { it.copy(notificationMessage = "No valid rows found in ${valDataset.name}") }
+                return@launch
+            }
 
             val firstTokens = lines[0].split(",")
             val hasHeader = firstTokens.firstOrNull()?.trim()?.toFloatOrNull() == null
@@ -1282,9 +1377,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     // Inference Controls
     fun setInferenceInputMode(mode: InferenceInputMode) {
+        if (mode != InferenceInputMode.TEXT_GENERATE) {
+            generationJob?.cancel()
+            generationJob = null
+        }
         _uiState.update {
             it.copy(
                 inputMode = mode,
+                isGeneratingText = if (mode == InferenceInputMode.TEXT_GENERATE) it.isGeneratingText else false,
                 cameraActive = mode == InferenceInputMode.CAMERA,
                 audioActive = mode == InferenceInputMode.AUDIO
             )
@@ -1296,17 +1396,162 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(file)
             return
         }
-        _uiState.update { it.copy(selectedInferenceModel = file) }
+        generationJob?.cancel()
+        generationJob = null
+        _uiState.update {
+            it.copy(
+                selectedInferenceModel = file,
+                isGeneratingText = false,
+                generatedTextOutput = "",
+                generatedCharsCount = 0
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val meta = ExecuTorchNativeEngine.loadModelFile(file.file.absolutePath)
+            val meta = loadNativeModelTracked(file)
+            val isGen = CharSequenceCodec.isGenerativeCharModel(meta)
             _uiState.update { state ->
                 state.copy(
                     inspectedBinaryMetadata = meta,
+                    inputMode = if (isGen) InferenceInputMode.TEXT_GENERATE else {
+                        if (state.inputMode == InferenceInputMode.TEXT_GENERATE) InferenceInputMode.MANUAL else state.inputMode
+                    },
                     manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim)
                 )
             }
-            runManualInference()
+            if (isGen) {
+                previewNextCharForSeed()
+            } else {
+                runManualInference()
+            }
         }
+    }
+
+    fun updateTextPromptSeed(seed: String) {
+        generationJob?.cancel()
+        generationJob = null
+        _uiState.update {
+            it.copy(
+                textPromptSeed = seed,
+                generatedTextOutput = "",
+                generatedCharsCount = 0,
+                isGeneratingText = false
+            )
+        }
+        if (!_uiState.value.isTraining) {
+            viewModelScope.launch(Dispatchers.IO) {
+                previewNextCharForSeed()
+            }
+        }
+    }
+
+    fun setGenerationTemperature(temp: Float) {
+        _uiState.update { it.copy(generationTemperature = temp.coerceIn(0.0f, 1.5f)) }
+    }
+
+    fun setGenerationMaxChars(maxChars: Int) {
+        _uiState.update { it.copy(generationMaxChars = maxChars.coerceIn(1, 240)) }
+    }
+
+    private suspend fun previewNextCharForSeed() {
+        val state = _uiState.value
+        val model = state.selectedInferenceModel ?: return
+        val meta = ensureNativeModelLoaded(model)
+        if (!CharSequenceCodec.isGenerativeCharModel(meta)) return
+        val ctxLen = CharSequenceCodec.contextLengthFor(meta)
+        val windowVec = CharSequenceCodec.encodeContextWindow(state.textPromptSeed, ctxLen)
+        val output = ExecuTorchNativeEngine.executeInference(windowVec, state.preferredBackend)
+        _uiState.update {
+            it.copy(
+                inspectedBinaryMetadata = meta,
+                inferenceOutput = output,
+                activeBackend = output.activeBackend
+            )
+        }
+    }
+
+    fun startTextGeneration(singleStepOnly: Boolean = false) {
+        val state = _uiState.value
+        if (state.isTraining) {
+            _uiState.update { it.copy(notificationMessage = "Wait for active training to finish before generating") }
+            return
+        }
+        val model = state.selectedInferenceModel ?: run {
+            _uiState.update { it.copy(notificationMessage = "Select a CharLM .pte model first") }
+            return
+        }
+
+        generationJob?.cancel()
+        generationJob = viewModelScope.launch(Dispatchers.IO) {
+            val meta = ensureNativeModelLoaded(model)
+            if (!CharSequenceCodec.isGenerativeCharModel(meta)) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingText = false,
+                        notificationMessage = "Selected model outputDim=${meta.outputDim} does not match 30-token CharLM vocab"
+                    )
+                }
+                return@launch
+            }
+
+            val ctxLen = CharSequenceCodec.contextLengthFor(meta)
+            val seed = _uiState.value.textPromptSeed
+            val existingGenerated = if (singleStepOnly) _uiState.value.generatedTextOutput else ""
+            val temperature = _uiState.value.generationTemperature
+            val steps = if (singleStepOnly) 1 else _uiState.value.generationMaxChars.coerceIn(1, 240)
+
+            _uiState.update {
+                it.copy(
+                    isGeneratingText = !singleStepOnly,
+                    generatedTextOutput = existingGenerated,
+                    generatedCharsCount = existingGenerated.length
+                )
+            }
+
+            val buffer = StringBuilder(seed).append(existingGenerated)
+            val generatedOnly = StringBuilder(existingGenerated)
+
+            for (step in 1..steps) {
+                if (!isActive) break
+                val windowVec = CharSequenceCodec.encodeContextWindow(buffer.toString(), ctxLen)
+                val output = ExecuTorchNativeEngine.executeInference(windowVec, _uiState.value.preferredBackend)
+                val nextId = CharSequenceCodec.sampleNextToken(output.probabilities, temperature)
+                val nextChar = CharSequenceCodec.charForId(nextId)
+
+                if (!singleStepOnly && nextChar == '\n' && generatedOnly.isNotEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            inferenceOutput = output,
+                            activeBackend = output.activeBackend
+                        )
+                    }
+                    break
+                }
+
+                buffer.append(nextChar)
+                generatedOnly.append(nextChar)
+
+                _uiState.update {
+                    it.copy(
+                        generatedTextOutput = generatedOnly.toString(),
+                        generatedCharsCount = generatedOnly.length,
+                        inferenceOutput = output,
+                        activeBackend = output.activeBackend
+                    )
+                }
+
+                if (!singleStepOnly) {
+                    delay(22L)
+                }
+            }
+
+            _uiState.update { it.copy(isGeneratingText = false) }
+        }
+    }
+
+    fun stopTextGeneration() {
+        generationJob?.cancel()
+        generationJob = null
+        _uiState.update { it.copy(isGeneratingText = false) }
     }
 
     fun updateManualInput(index: Int, value: Float) {
@@ -1320,7 +1565,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     fun runManualInference() {
         val input = _uiState.value.manualInputs.toFloatArray()
+        val infModel = _uiState.value.selectedInferenceModel
         viewModelScope.launch(Dispatchers.IO) {
+            if (infModel != null && !_uiState.value.isTraining) {
+                ensureNativeModelLoaded(infModel)
+            }
             val output = ExecuTorchNativeEngine.executeInference(input, _uiState.value.preferredBackend)
             _uiState.update {
                 it.copy(
@@ -1336,10 +1585,18 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(dataset)
             return
         }
+        val project = _uiState.value.activeProject ?: return
+        val infModel = _uiState.value.selectedInferenceModel
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBatchEvaluating = true) }
-            val expectedInDim = (_uiState.value.inspectedBinaryMetadata?.inputDim ?: 4).coerceIn(1, 64)
-            val lines = dataset.file.readLines().filter { it.isNotBlank() }
+            val meta = if (infModel != null && !_uiState.value.isTraining) {
+                ensureNativeModelLoaded(infModel)
+            } else {
+                _uiState.value.inspectedBinaryMetadata
+            }
+            val expectedInDim = (meta?.inputDim ?: 120).coerceIn(1, 512)
+            val resolvedFile = resolveDatasetFileForEngine(project, dataset, meta)
+            val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
             val hasHeader = lines.firstOrNull()?.split(",")?.firstOrNull()?.trim()?.toFloatOrNull() == null
             val dataRows = if (hasHeader) lines.drop(1) else lines
             val results = mutableListOf<BatchResultRow>()
@@ -1369,7 +1626,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     fun feedSensorTensor(tensor: FloatArray) {
         if (tensor.isEmpty()) return
-        val targetDim = (_uiState.value.inspectedBinaryMetadata?.inputDim ?: _uiState.value.manualInputs.size).coerceIn(1, 64)
+        val targetDim = (_uiState.value.inspectedBinaryMetadata?.inputDim ?: _uiState.value.manualInputs.size).coerceIn(1, 512)
         val adapted = FloatArray(targetDim) { idx -> tensor[idx % tensor.size] }
         viewModelScope.launch(Dispatchers.IO) {
             val output = ExecuTorchNativeEngine.executeInference(adapted, _uiState.value.preferredBackend)
@@ -1707,6 +1964,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         super.onCleared()
         agentJob?.cancel()
+        generationJob?.cancel()
         CoroutineScope(Dispatchers.IO).launch {
             chatRepository.closeCurrent()
         }

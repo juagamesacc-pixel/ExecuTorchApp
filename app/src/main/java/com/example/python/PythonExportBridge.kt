@@ -224,18 +224,18 @@ class PythonExportBridge(
         }
         onLog(validation.message)
 
-        var inD = 4
-        var hidD = 16
-        var outD = 3
+        var inD = 120
+        var hidD = 64
+        var outD = 30
         val py = ensureChaquopyStarted()
         if (py != null) {
             try {
                 val bridgeMod = py.getModule("execulab_bridge")
                 val dimsJson = bridgeMod.callAttr("inspect_architecture_dims", resolvedScript).toString()
                 val dimsObj = JSONObject(dimsJson)
-                inD = dimsObj.optInt("inputDim", 4)
-                hidD = dimsObj.optInt("hiddenDim", 16)
-                outD = dimsObj.optInt("outputDim", 3)
+                inD = dimsObj.optInt("inputDim", 120)
+                hidD = dimsObj.optInt("hiddenDim", 64)
+                outD = dimsObj.optInt("outputDim", 30)
                 onLog("[Chaquopy AST] Detected layer dims: input=$inD, hidden=$hidD, classes=$outD")
             } catch (t: Throwable) {
                 Log.w(TAG, "Dim extraction fallback: ${t.message}")
@@ -294,9 +294,9 @@ class PythonExportBridge(
         onLog: ((String) -> Unit)? = null
     ): WorkspaceFile? {
         val cleanModelName = if (modelName.endsWith(".pte", ignoreCase = true)) modelName else "$modelName.pte"
-        val inD = inputDim.coerceIn(1, 64)
-        val hidD = hiddenDim.coerceIn(2, 256)
-        val outD = outputDim.coerceIn(2, 64)
+        val inD = inputDim.coerceIn(1, 512)
+        val hidD = hiddenDim.coerceIn(2, 512)
+        val outD = outputDim.coerceIn(2, 256)
         return try {
             val destFile = File(workspaceManager.getFolderDir(project, WorkspaceFolder.MODELS), cleanModelName)
             val r = Random(42)

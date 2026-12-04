@@ -283,9 +283,9 @@ def validate_python_ast(source: str) -> str:
 
 def inspect_architecture_dims(source: str) -> str:
     """Inspect Linear(in_features, out_features) or constructor defaults in Python model scripts."""
-    in_dim = 4
-    hid_dim = 16
-    out_dim = 3
+    in_dim = 120
+    hid_dim = 64
+    out_dim = 30
     try:
         tree = ast.parse(source)
         linear_dims = []
@@ -317,9 +317,9 @@ def inspect_architecture_dims(source: str) -> str:
                 for idx, default_node in enumerate(node.args.defaults):
                     if isinstance(default_node, ast.Constant) and isinstance(default_node.value, int):
                         defaults[arg_names[offset + idx]] = default_node.value
-                in_dim = defaults.get("in_features", defaults.get("input_dim", in_dim))
+                in_dim = defaults.get("in_features", defaults.get("input_dim", defaults.get("context_vocab_dim", in_dim)))
                 hid_dim = defaults.get("hidden", defaults.get("hidden_dim", hid_dim))
-                out_dim = defaults.get("num_classes", defaults.get("output_dim", out_dim))
+                out_dim = defaults.get("num_classes", defaults.get("output_dim", defaults.get("vocab_size", out_dim)))
 
         if len(linear_dims) >= 2:
             in_dim = linear_dims[0][0]
@@ -329,9 +329,9 @@ def inspect_architecture_dims(source: str) -> str:
         pass
 
     return json.dumps({
-        "inputDim": max(1, min(64, int(in_dim))),
-        "hiddenDim": max(2, min(256, int(hid_dim))),
-        "outputDim": max(2, min(64, int(out_dim))),
+        "inputDim": max(1, min(512, int(in_dim))),
+        "hiddenDim": max(2, min(512, int(hid_dim))),
+        "outputDim": max(2, min(256, int(out_dim))),
     })
 
 
