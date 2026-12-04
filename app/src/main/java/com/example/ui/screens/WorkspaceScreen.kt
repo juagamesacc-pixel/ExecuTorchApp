@@ -431,7 +431,9 @@ fun WorkspaceScreen(
         } else {
             // Syntax-Highlighted Code & Config Editor
             val isPy = selectedFile.name.endsWith(".py", ignoreCase = true)
-            val isJson = selectedFile.name.endsWith(".json", ignoreCase = true)
+            val isConfigFile = selectedFile.name.endsWith(".json", ignoreCase = true) ||
+                selectedFile.name.endsWith(".yaml", ignoreCase = true) ||
+                selectedFile.name.endsWith(".yml", ignoreCase = true)
             val syntaxTransformation = remember(selectedFile.name) {
                 CodeSyntaxVisualTransformation(selectedFile.name)
             }
@@ -548,7 +550,7 @@ fun WorkspaceScreen(
                                 Text("Paths", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                             }
 
-                            if (isJson) {
+                            if (isConfigFile) {
                                 Button(
                                     onClick = onApplyConfig,
                                     colors = ButtonDefaults.buttonColors(containerColor = AmberXNNPACK, contentColor = ObsidianVoid),

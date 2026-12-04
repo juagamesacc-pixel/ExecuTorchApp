@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
@@ -85,6 +86,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.engine.CharSequenceCodec
+import com.example.engine.ModelTaskType
+import com.example.engine.PipelineConfig
 import com.example.ui.ExecuLabUiState
 import com.example.ui.InferenceInputMode
 import com.example.ui.InspectorSheetType
@@ -97,6 +100,7 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianSubtle
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.PurpleTorch
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -113,6 +117,9 @@ import kotlin.math.sqrt
 fun InferenceScreen(
     uiState: ExecuLabUiState,
     onSelectModel: (WorkspaceFile) -> Unit,
+    onSelectConfig: (WorkspaceFile) -> Unit,
+    onUpdateConfig: ((PipelineConfig) -> PipelineConfig) -> Unit,
+    onSaveConfig: () -> Unit,
     onSetInputMode: (InferenceInputMode) -> Unit,
     onUpdatePromptSeed: (String) -> Unit,
     onSetTemperature: (Float) -> Unit,
@@ -130,6 +137,7 @@ fun InferenceScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val cfg = uiState.activeConfig
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -147,6 +155,9 @@ fun InferenceScreen(
 
     val latestFeedSensor by rememberUpdatedState(onFeedSensorTensor)
     val latestAudioCallback by rememberUpdatedState(onAudioBandsUpdated)
+    val latestImageScale by rememberUpdatedState(cfg.imageScale)
+    val latestImageColorMode by rememberUpdatedState(cfg.imageColorMode)
+    val latestAudioGain by rememberUpdatedState(cfg.audioGain)
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -173,9 +184,9 @@ fun InferenceScreen(
                     BitmapFactory.decodeStream(stream, null, opts)
                 }
                 if (bmp != null) {
-                    val features = extractBitmapFeatures(bmp)
+                    val features = extractBitmapFeatures(bmp, latestImageScale, latestImageColorMode)
                     bmp.recycle()
-                    lastImageLabel = "Sampled Image -> [${features.joinToString(", ") { String.format(Locale.US, "%.2f", it) }}]"
+                    lastImageLabel = "Sampled Image (${latestImageColorMode}) -> [${features.joinToString(", ") { String.format(Locale.US, "%.2f", it) }}]"
                     latestFeedSensor(features)
                 }
             } catch (e: Exception) {
@@ -184,22 +195,32 @@ fun InferenceScreen(
         }
     }
 
-    // Real AudioRecord PCM capture & spectral/energy feature extraction
-    LaunchedEffect(uiState.inputMode, hasAudioPermission) {
+    // Real AudioRecord PCM capture & config-driven spectral/energy feature extraction
+    LaunchedEffect(uiState.inputMode, hasAudioPermission, cfg.audioSampleRateHz, cfg.audioFrameSize) {
         if (uiState.inputMode != InferenceInputMode.AUDIO || !hasAudioPermission) return@LaunchedEffect
         audioError = null
         withContext(Dispatchers.IO) {
-            val sampleRate = 16000
-            val minBuf = AudioRecord.getMinBufferSize(
+            val requestedRate = cfg.audioSampleRateHz
+            var sampleRate = requestedRate
+            var minBuf = AudioRecord.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
+            if (minBuf <= 0 && sampleRate != 16000) {
+                sampleRate = 16000
+                minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+            }
             if (minBuf <= 0) {
                 audioError = "AudioRecord unavailable on this hardware configuration."
                 return@withContext
             }
 
+            val frameSize = cfg.audioFrameSize.coerceIn(256, 4096)
             var recorder: AudioRecord? = null
             try {
                 @SuppressLint("MissingPermission")
@@ -208,7 +229,7 @@ fun InferenceScreen(
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf, 2048)
+                    maxOf(minBuf, frameSize * 2)
                 )
                 if (rec.state != AudioRecord.STATE_INITIALIZED) {
                     audioError = "Microphone failed to initialize (AudioRecord uninitialized)."
@@ -217,7 +238,7 @@ fun InferenceScreen(
                 }
                 recorder = rec
                 rec.startRecording()
-                val buffer = ShortArray(1024)
+                val buffer = ShortArray(frameSize)
                 var lastEmit = 0L
 
                 while (isActive) {
@@ -226,7 +247,7 @@ fun InferenceScreen(
                         val now = System.currentTimeMillis()
                         if (now - lastEmit >= 220L) {
                             lastEmit = now
-                            val bands = computeAudioBands(buffer, read)
+                            val bands = computeAudioBands(buffer, read, latestAudioGain)
                             withContext(Dispatchers.Main) {
                                 latestAudioCallback(bands)
                             }
@@ -256,7 +277,7 @@ fun InferenceScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
     ) {
-        // Model Selection Banner
+        // Model & Config Banner
         Card(
             colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
             border = BorderStroke(1.dp, ObsidianBorder),
@@ -264,23 +285,57 @@ fun InferenceScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
+                val activeInDim = uiState.inspectedBinaryMetadata?.inputDim ?: cfg.inputDim
+                val activeOutDim = uiState.inspectedBinaryMetadata?.outputDim ?: cfg.outputDim
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "ACTIVE EXECUTORCH MODEL",
-                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
-                        color = CyanVulkan
-                    )
-                    val activeInDim = uiState.inspectedBinaryMetadata?.inputDim ?: uiState.manualInputs.size
-                    val activeOutDim = uiState.inspectedBinaryMetadata?.outputDim ?: 3
-                    Text(
-                        text = "Tensor: [1, $activeInDim] -> [$activeOutDim]",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "ACTIVE EXECUTORCH MODEL",
+                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                            color = CyanVulkan
+                        )
+                        Text(
+                            text = "${cfg.taskType.label} • ${cfg.architecture} • [$activeInDim → $activeOutDim]",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .testTag("save_inference_config_button")
+                            .defaultMinSize(minHeight = 36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (uiState.configDirtyFromUi) AmberXNNPACK else ObsidianElevated)
+                            .border(
+                                1.dp,
+                                if (uiState.configDirtyFromUi) AmberXNNPACK else ObsidianBorder,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable(enabled = !uiState.isTraining) { onSaveConfig() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Save,
+                                contentDescription = "Save Config",
+                                tint = if (uiState.configDirtyFromUi) ObsidianVoid else TextPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (uiState.configDirtyFromUi) "Save Config*" else "Save Config",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (uiState.configDirtyFromUi) ObsidianVoid else TextPrimary
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -311,19 +366,84 @@ fun InferenceScreen(
                         }
                     }
                 }
+
+                if (uiState.configsList.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Cfg:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        uiState.configsList.forEach { cfgFile ->
+                            val isSelected = cfgFile.file.absolutePath == uiState.selectedConfigFile?.file?.absolutePath
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isSelected) PurpleTorch.copy(alpha = 0.2f) else ObsidianVoid)
+                                    .border(1.dp, if (isSelected) PurpleTorch else ObsidianBorder, RoundedCornerShape(6.dp))
+                                    .clickable { onSelectConfig(cfgFile) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = cfgFile.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSelected) PurpleTorch else TextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Task:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    ModelTaskType.entries.forEach { task ->
+                        val isSel = cfg.taskType == task
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 30.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isSel) AmberXNNPACK.copy(alpha = 0.2f) else ObsidianVoid)
+                                .border(1.dp, if (isSel) AmberXNNPACK else ObsidianBorder, RoundedCornerShape(6.dp))
+                                .clickable { onUpdateConfig { cur -> cur.copy(taskType = task) } }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = task.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSel) AmberXNNPACK else TextSecondary
+                            )
+                        }
+                    }
+                }
             }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Input Mode Switcher
+        // Config-Driven Input Mode Switcher
+        val availableModes = remember(cfg, uiState.inspectedBinaryMetadata) {
+            cfg.availableModes(uiState.inspectedBinaryMetadata)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            InferenceInputMode.values().forEach { mode ->
+            availableModes.forEach { mode ->
                 val isSelected = uiState.inputMode == mode
                 Box(
                     modifier = Modifier
@@ -359,8 +479,9 @@ fun InferenceScreen(
             Column(modifier = Modifier.padding(14.dp)) {
                 when (uiState.inputMode) {
                     InferenceInputMode.TEXT_GENERATE -> {
-                        val ctxLen = CharSequenceCodec.contextLengthFor(uiState.inspectedBinaryMetadata)
-                        val isCharModel = CharSequenceCodec.isGenerativeCharModel(uiState.inspectedBinaryMetadata)
+                        val vocab = cfg.effectiveVocab
+                        val ctxLen = CharSequenceCodec.contextLengthFor(uiState.inspectedBinaryMetadata, vocab)
+                        val isGenCapable = cfg.isGenerativeCapable(uiState.inspectedBinaryMetadata)
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -368,21 +489,21 @@ fun InferenceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "LETTER-BY-LETTER GENERATOR",
+                                text = "AUTOREGRESSIVE SEQUENCE GENERATOR",
                                 style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                                 color = CyanVulkan
                             )
                             Text(
-                                text = "Ctx $ctxLen • ${uiState.generatedCharsCount} chars",
+                                text = "Ctx $ctxLen • Vocab ${vocab.length} • ${uiState.generatedCharsCount} tok",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = EmeraldValid
                             )
                         }
 
-                        if (!isCharModel && uiState.inspectedBinaryMetadata != null) {
+                        if (!isGenCapable && uiState.inspectedBinaryMetadata != null) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Loaded model outputs ${uiState.inspectedBinaryMetadata.outputDim} dims (CharLM expects ${CharSequenceCodec.VOCAB_SIZE}).",
+                                text = "Loaded model outputs ${uiState.inspectedBinaryMetadata.outputDim} dims (configured vocab expects ${vocab.length}).",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AmberXNNPACK
                             )
@@ -394,7 +515,7 @@ fun InferenceScreen(
                             value = uiState.textPromptSeed,
                             onValueChange = onUpdatePromptSeed,
                             label = { Text("Prompt Seed", style = MaterialTheme.typography.labelSmall) },
-                            placeholder = { Text("Type starter letters e.g. tiny neural ", color = TextMuted) },
+                            placeholder = { Text("Type starter text or pick a seed from config/dataset", color = TextMuted) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = CyanVulkan,
@@ -410,37 +531,32 @@ fun InferenceScreen(
                                 .testTag("text_prompt_seed_input")
                         )
 
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                "tiny neural ",
-                                "hello ",
-                                "vulkan ",
-                                "the quick ",
-                                "execulab "
-                            ).forEach { seedPreset ->
-                                val isSame = uiState.textPromptSeed == seedPreset
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 32.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isSame) CyanVulkan.copy(alpha = 0.16f) else ObsidianVoid)
-                                        .border(1.dp, if (isSame) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
-                                        .clickable { onUpdatePromptSeed(seedPreset) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "\"${seedPreset.trim()}\"",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CyanVulkan
-                                    )
+                        if (cfg.quickPrompts.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                cfg.quickPrompts.forEach { seedPreset ->
+                                    val isSame = uiState.textPromptSeed == seedPreset
+                                    Box(
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 32.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isSame) CyanVulkan.copy(alpha = 0.16f) else ObsidianVoid)
+                                            .border(1.dp, if (isSame) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
+                                            .clickable { onUpdatePromptSeed(seedPreset) }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "\"${seedPreset.trim()}\"",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CyanVulkan
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -456,7 +572,7 @@ fun InferenceScreen(
                                 Text(text = "Temp", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    listOf(0.0f to "0.0", 0.25f to "0.25", 0.65f to "0.65").forEach { (tempVal, lbl) ->
+                                    listOf(0.0f to "0.0", 0.25f to "0.25", 0.65f to "0.65", 1.0f to "1.0").forEach { (tempVal, lbl) ->
                                         val isSel = abs(uiState.generationTemperature - tempVal) < 0.02f
                                         Box(
                                             modifier = Modifier
@@ -478,10 +594,10 @@ fun InferenceScreen(
                             }
 
                             Column(horizontalAlignment = Alignment.End) {
-                                Text(text = "Max Letters", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                Text(text = "Max Tokens", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    listOf(48, 72, 120).forEach { lenOpt ->
+                                    listOf(48, 72, 128, 256).forEach { lenOpt ->
                                         val isSel = uiState.generationMaxChars == lenOpt
                                         Box(
                                             modifier = Modifier
@@ -512,7 +628,7 @@ fun InferenceScreen(
                             if (!uiState.isGeneratingText) {
                                 Button(
                                     onClick = onStartTextGeneration,
-                                    enabled = isCharModel && !uiState.isTraining,
+                                    enabled = isGenCapable && !uiState.isTraining,
                                     colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
                                     shape = RoundedCornerShape(8.dp),
                                     modifier = Modifier
@@ -522,7 +638,7 @@ fun InferenceScreen(
                                 ) {
                                     Icon(Icons.Default.AutoAwesome, contentDescription = "Generate", modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Generate Letters", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                    Text("Generate", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
                                 }
                             } else {
                                 Button(
@@ -542,7 +658,7 @@ fun InferenceScreen(
 
                             Button(
                                 onClick = onStepTextGeneration,
-                                enabled = isCharModel && !uiState.isGeneratingText && !uiState.isTraining,
+                                enabled = isGenCapable && !uiState.isGeneratingText && !uiState.isTraining,
                                 colors = ButtonDefaults.buttonColors(containerColor = ObsidianElevated, contentColor = EmeraldValid),
                                 border = BorderStroke(1.dp, EmeraldValid.copy(alpha = 0.5f)),
                                 shape = RoundedCornerShape(8.dp),
@@ -551,7 +667,7 @@ fun InferenceScreen(
                                     .weight(1f)
                                     .height(48.dp)
                             ) {
-                                Text("+1 Letter", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                Text("+1 Token", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
                             }
                         }
 
@@ -581,7 +697,7 @@ fun InferenceScreen(
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Tap 'Generate Letters' to autoregressively emit tokens from CharLM (train sentences_train.csv in Train & Test first for fluent sentences).",
+                                        text = "Tap 'Generate' to autoregressively sample tokens from the loaded sequence model.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextMuted
                                     )
@@ -608,6 +724,9 @@ fun InferenceScreen(
                     }
 
                     InferenceInputMode.MANUAL -> {
+                        val safeMin = cfg.featureMin
+                        val safeMax = if (cfg.featureMax > cfg.featureMin) cfg.featureMax else cfg.featureMin + 1.0f
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -635,9 +754,45 @@ fun InferenceScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Range:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(
+                                Triple(0f, 1f, "0..1"),
+                                Triple(-1f, 1f, "-1..1"),
+                                Triple(0f, 10f, "0..10")
+                            ).forEach { (rMin, rMax, rLabel) ->
+                                val isSel = abs(safeMin - rMin) < 0.01f && abs(safeMax - rMax) < 0.01f
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                        .clickable {
+                                            onUpdateConfig { cur -> cur.copy(featureMin = rMin, featureMax = rMax) }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = rLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSel) ObsidianVoid else TextPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
                         if (uiState.manualInputs.size > 16) {
                             Text(
-                                text = "Showing first 16 of ${uiState.manualInputs.size} tensor features (use Text Gen tab for character prompts).",
+                                text = "Showing first 16 of ${uiState.manualInputs.size} tensor features.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextMuted
                             )
@@ -645,12 +800,13 @@ fun InferenceScreen(
                         }
 
                         uiState.manualInputs.take(16).forEachIndexed { idx, value ->
+                            val featLabel = cfg.featureNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Feature $idx"
                             Column(modifier = Modifier.padding(vertical = 2.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(text = "Feature $idx", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                    Text(text = featLabel, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                                     Text(
                                         text = String.format(Locale.US, "%.2f", value),
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
@@ -658,9 +814,9 @@ fun InferenceScreen(
                                     )
                                 }
                                 Slider(
-                                    value = value.coerceIn(0f, 1.0f),
+                                    value = value.coerceIn(safeMin, safeMax),
                                     onValueChange = { onUpdateManualInput(idx, it) },
-                                    valueRange = 0.0f..1.0f,
+                                    valueRange = safeMin..safeMax,
                                     colors = SliderDefaults.colors(
                                         thumbColor = CyanVulkan,
                                         activeTrackColor = CyanVulkan,
@@ -672,11 +828,38 @@ fun InferenceScreen(
                     }
 
                     InferenceInputMode.CSV_BATCH -> {
-                        Text(
-                            text = "CSV DATASET BATCH PROFILER",
-                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
-                            color = TextPrimary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "DATASET BATCH PROFILER",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                                color = TextPrimary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Conf≥", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                listOf(0.0f, 0.25f, 0.50f, 0.75f).forEach { th ->
+                                    val isSel = abs(cfg.confidenceThreshold - th) < 0.02f
+                                    Box(
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 26.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                            .clickable { onUpdateConfig { cur -> cur.copy(confidenceThreshold = th) } }
+                                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "${(th * 100).toInt()}%",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = if (isSel) ObsidianVoid else TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Spacer(modifier = Modifier.height(8.dp))
 
                         val valDataset = uiState.selectedValDataset ?: uiState.selectedDataset
@@ -702,15 +885,16 @@ fun InferenceScreen(
 
                             if (uiState.batchResults.isEmpty()) {
                                 Text(
-                                    text = "Tap 'Run Batch' to profile rows/windows in ${valDataset.name} through the native runtime.",
+                                    text = "Tap 'Run Batch' to profile samples in ${valDataset.name} through the native runtime.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextMuted
                                 )
                             } else {
                                 val avgLat = uiState.batchResults.map { it.latencyMs }.average().toFloat()
-                                val isCharBatch = uiState.inspectedBinaryMetadata?.outputDim == CharSequenceCodec.VOCAB_SIZE
+                                val isGenCapable = cfg.isGenerativeCapable(uiState.inspectedBinaryMetadata)
+                                val passingCount = uiState.batchResults.count { it.confidence >= cfg.confidenceThreshold }
                                 Text(
-                                    text = "${uiState.batchResults.size} windows evaluated • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms/sample",
+                                    text = "${uiState.batchResults.size} evaluated ($passingCount ≥ ${(cfg.confidenceThreshold * 100).toInt()}%) • Avg ${String.format(Locale.US, "%.2f", avgLat)} ms",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EmeraldValid
                                 )
@@ -727,11 +911,9 @@ fun InferenceScreen(
                                         } else {
                                             "[${row.features.joinToString(", ") { String.format(Locale.US, "%.1f", it) }}]"
                                         }
-                                        val predLabel = if (isCharBatch) {
-                                            "${CharSequenceCodec.displayToken(row.predictedClass)} (${(row.confidence * 100).toInt()}%)"
-                                        } else {
-                                            "C${row.predictedClass} (${(row.confidence * 100).toInt()}%)"
-                                        }
+                                        val classText = resolvePredictionLabel(row.predictedClass, cfg, isGenCapable)
+                                        val aboveThreshold = row.confidence >= cfg.confidenceThreshold
+                                        val predLabel = "$classText (${(row.confidence * 100).toInt()}%)"
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -748,7 +930,7 @@ fun InferenceScreen(
                                             Text(
                                                 text = predLabel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = EmeraldValid
+                                                color = if (aboveThreshold) EmeraldValid else AmberXNNPACK
                                             )
                                             Text(
                                                 text = "${String.format(Locale.US, "%.2f", row.latencyMs)} ms",
@@ -761,7 +943,7 @@ fun InferenceScreen(
                             }
                         } else {
                             Text(
-                                text = "No CSV dataset found in /datasets.",
+                                text = "No dataset found in /datasets.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextMuted
                             )
@@ -775,7 +957,7 @@ fun InferenceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "CAMERAX + PHOTO TENSOR INPUT",
+                                text = "VISION / CAMERA TENSOR INPUT",
                                 style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                                 color = TextPrimary
                             )
@@ -796,6 +978,65 @@ fun InferenceScreen(
                                 Icon(Icons.Default.Image, contentDescription = "Pick Photo", modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Photo Picker", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Config-Driven Vision Controls
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Scale:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(0.5f, 1.0f, 2.0f, 5.0f).forEach { sVal ->
+                                val isSel = abs(cfg.imageScale - sVal) < 0.05f
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(imageScale = sVal) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("${sVal}x", style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Mode:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf("luma_quads" to "Quads", "rgb_luma" to "RGB", "patch_grid" to "Grid").forEach { (mKey, mLbl) ->
+                                val isSel = cfg.imageColorMode == mKey
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) AmberXNNPACK else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(imageColorMode = mKey) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(mLbl, style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Cadence:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(120, 260, 500).forEach { ms ->
+                                val isSel = cfg.cameraIntervalMs == ms
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) EmeraldValid else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(cameraIntervalMs = ms) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("${ms}ms", style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
                             }
                         }
 
@@ -830,7 +1071,7 @@ fun InferenceScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "Grant Camera permission for live CameraX YUV frame analysis, or use Photo Picker above.",
+                                    text = "Grant Camera permission for live CameraX frame analysis, or use Photo Picker above.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -848,6 +1089,9 @@ fun InferenceScreen(
                         } else {
                             CameraXAnalyzerPreview(
                                 lifecycleOwner = lifecycleOwner,
+                                imageScale = cfg.imageScale,
+                                imageColorMode = cfg.imageColorMode,
+                                sampleIntervalMs = cfg.cameraIntervalMs.toLong(),
                                 onFeaturesExtracted = { features -> latestFeedSensor(features) },
                                 onError = { msg -> cameraError = msg }
                             )
@@ -856,10 +1100,69 @@ fun InferenceScreen(
 
                     InferenceInputMode.AUDIO -> {
                         Text(
-                            text = "LIVE MICROPHONE PCM ENERGY SPECTRUM",
+                            text = "AUDIO / SIGNAL PCM ENERGY SPECTRUM",
                             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                             color = TextPrimary
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Config-Driven Audio Controls
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Gain:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(0.5f, 1.0f, 2.0f, 4.0f).forEach { gVal ->
+                                val isSel = abs(cfg.audioGain - gVal) < 0.05f
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) AmberXNNPACK else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(audioGain = gVal) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("${gVal}x", style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Rate:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(8000 to "8k", 16000 to "16k", 44100 to "44.1k").forEach { (sr, srLbl) ->
+                                val isSel = cfg.audioSampleRateHz == sr
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) CyanVulkan else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(audioSampleRateHz = sr) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(srLbl, style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Frame:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            listOf(512, 1024, 2048).forEach { fSz ->
+                                val isSel = cfg.audioFrameSize == fSz
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 28.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) EmeraldValid else ObsidianElevated)
+                                        .clickable { onUpdateConfig { cur -> cur.copy(audioFrameSize = fSz) } }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("$fSz", style = MaterialTheme.typography.labelSmall, color = if (isSel) ObsidianVoid else TextPrimary)
+                                }
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(8.dp))
 
                         audioError?.let { err ->
@@ -886,7 +1189,7 @@ fun InferenceScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "Microphone permission required to capture 16kHz PCM frames via AudioRecord.",
+                                    text = "Microphone permission required to capture ${cfg.audioSampleRateHz / 1000}kHz PCM frames via AudioRecord.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -936,7 +1239,7 @@ fun InferenceScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Real-Time Inference Output Prediction Card
+        // Generalized Config-Driven Inference Output Prediction Card
         uiState.inferenceOutput?.let { out ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
@@ -945,13 +1248,10 @@ fun InferenceScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    val isCharVocab = out.probabilities.size == CharSequenceCodec.VOCAB_SIZE
+                    val isGenOutput = cfg.isGenerativeCapable(uiState.inspectedBinaryMetadata) &&
+                        out.probabilities.size == cfg.effectiveVocab.length
                     val predictedClassIdx = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
-                    val headlineValue = if (isCharVocab) {
-                        CharSequenceCodec.displayToken(predictedClassIdx)
-                    } else {
-                        "Class $predictedClassIdx"
-                    }
+                    val headlineValue = resolvePredictionLabel(predictedClassIdx, cfg, isGenOutput)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -960,7 +1260,7 @@ fun InferenceScreen(
                     ) {
                         Column {
                             Text(
-                                text = if (isCharVocab) "NEXT CHARACTER PREDICTION" else "PREDICTED OUTPUT",
+                                text = if (isGenOutput) "NEXT SEQUENCE TOKEN" else "PREDICTED OUTPUT",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextMuted
                             )
@@ -1003,22 +1303,50 @@ fun InferenceScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Text(
-                        text = if (isCharVocab) "Top-6 Next-Character Probabilities" else "Softmax Probability Distribution",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isGenOutput) "Top-${cfg.topK} Token Distribution" else "Output Distribution (Top ${cfg.topK})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(3 to "3", 6 to "6", 10 to "10", 32 to "All").forEach { (kVal, kLbl) ->
+                                val isSel = cfg.topK == kVal
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 24.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSel) CyanVulkan else ObsidianVoid)
+                                        .border(1.dp, if (isSel) CyanVulkan else ObsidianBorder, RoundedCornerShape(4.dp))
+                                        .clickable { onUpdateConfig { cur -> cur.copy(topK = kVal) } }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = kLbl,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = if (isSel) ObsidianVoid else TextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    val itemsToShow: List<Pair<Int, Float>> = if (isCharVocab) {
-                        CharSequenceCodec.topTokenCandidates(out.probabilities, topK = 6)
-                    } else {
-                        out.probabilities.indices.take(8).map { idx -> idx to out.probabilities[idx] }
-                    }
+                    val itemsToShow: List<Pair<Int, Float>> = CharSequenceCodec.topTokenCandidates(
+                        out.probabilities,
+                        topK = cfg.topK.coerceIn(1, out.probabilities.size.coerceAtLeast(1))
+                    )
 
                     itemsToShow.forEach { (idx, prob) ->
-                        val name = if (isCharVocab) CharSequenceCodec.displayToken(idx) else "Class $idx"
+                        val name = resolvePredictionLabel(idx, cfg, isGenOutput)
                         val animatedProb by animateFloatAsState(targetValue = prob, label = "prob_bar")
+                        val isWinner = idx == predictedClassIdx
+                        val meetsConf = prob >= cfg.confidenceThreshold
                         Column(modifier = Modifier.padding(vertical = 3.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1028,7 +1356,11 @@ fun InferenceScreen(
                                 Text(
                                     text = "${String.format(Locale.US, "%.1f", prob * 100)}%",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (idx == predictedClassIdx) EmeraldValid else TextSecondary
+                                    color = when {
+                                        isWinner && meetsConf -> EmeraldValid
+                                        isWinner -> AmberXNNPACK
+                                        else -> TextSecondary
+                                    }
                                 )
                             }
                             Spacer(modifier = Modifier.height(2.dp))
@@ -1038,7 +1370,11 @@ fun InferenceScreen(
                                     .fillMaxWidth()
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(3.dp)),
-                                color = if (idx == predictedClassIdx) EmeraldValid else CyanVulkan,
+                                color = when {
+                                    isWinner && meetsConf -> EmeraldValid
+                                    isWinner -> AmberXNNPACK
+                                    else -> CyanVulkan
+                                },
                                 trackColor = ObsidianVoid
                             )
                         }
@@ -1067,9 +1403,24 @@ fun InferenceScreen(
     }
 }
 
+private fun resolvePredictionLabel(
+    classIndex: Int,
+    config: PipelineConfig,
+    isGenerativeOutput: Boolean
+): String {
+    config.classLabels.getOrNull(classIndex)?.takeIf { it.isNotBlank() }?.let { return it }
+    if (isGenerativeOutput) {
+        return CharSequenceCodec.displayToken(classIndex, config.effectiveVocab)
+    }
+    return "Class $classIndex"
+}
+
 @Composable
 private fun CameraXAnalyzerPreview(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    imageScale: Float,
+    imageColorMode: String,
+    sampleIntervalMs: Long,
     onFeaturesExtracted: (FloatArray) -> Unit,
     onError: (String) -> Unit
 ) {
@@ -1080,6 +1431,9 @@ private fun CameraXAnalyzerPreview(
         }
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val curScale by rememberUpdatedState(imageScale)
+    val curColorMode by rememberUpdatedState(imageColorMode)
+    val curIntervalMs by rememberUpdatedState(sampleIntervalMs)
 
     DisposableEffect(lifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
@@ -1098,7 +1452,7 @@ private fun CameraXAnalyzerPreview(
                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             try {
                                 val now = System.currentTimeMillis()
-                                if (now - lastAnalyzeMs >= 260L && imageProxy.planes.isNotEmpty()) {
+                                if (now - lastAnalyzeMs >= curIntervalMs && imageProxy.planes.isNotEmpty()) {
                                     lastAnalyzeMs = now
                                     val yPlane = imageProxy.planes[0]
                                     val buffer = yPlane.buffer
@@ -1117,6 +1471,11 @@ private fun CameraXAnalyzerPreview(
                                     var c1 = 0
                                     var c2 = 0
                                     var c3 = 0
+                                    var lumaMin = 255
+                                    var lumaMax = 0
+                                    var lumaSqSum = 0.0
+                                    var centerSum = 0L
+                                    var centerCnt = 0
 
                                     val stepY = maxOf(1, h / 24)
                                     val stepX = maxOf(1, w / 24)
@@ -1126,6 +1485,14 @@ private fun CameraXAnalyzerPreview(
                                             val idx = rowOffset + x
                                             if (idx < bytes.size) {
                                                 val luma = bytes[idx].toInt() and 0xFF
+                                                if (luma < lumaMin) lumaMin = luma
+                                                if (luma > lumaMax) lumaMax = luma
+                                                val norm = luma / 255.0
+                                                lumaSqSum += norm * norm
+                                                if (x in (w / 4)..(3 * w / 4) && y in (h / 4)..(3 * h / 4)) {
+                                                    centerSum += luma
+                                                    centerCnt++
+                                                }
                                                 when {
                                                     y < h / 2 && x < w / 2 -> { q0 += luma; c0++ }
                                                     y < h / 2 && x >= w / 2 -> { q1 += luma; c1++ }
@@ -1136,13 +1503,32 @@ private fun CameraXAnalyzerPreview(
                                         }
                                     }
 
-                                    // Map normalized luminance quadrants into [0..7.5] feature space
-                                    val features = floatArrayOf(
-                                        ((q0.toFloat() / maxOf(1, c0)) / 255f) * 7.5f,
-                                        ((q1.toFloat() / maxOf(1, c1)) / 255f) * 5.0f,
-                                        ((q2.toFloat() / maxOf(1, c2)) / 255f) * 6.5f,
-                                        ((q3.toFloat() / maxOf(1, c3)) / 255f) * 2.8f
-                                    )
+                                    val scale = curScale
+                                    val totalCnt = maxOf(1, c0 + c1 + c2 + c3)
+                                    val features = when (curColorMode) {
+                                        "rgb_luma" -> {
+                                            val meanLuma = ((q0 + q1 + q2 + q3).toFloat() / totalCnt) / 255f
+                                            val contrast = ((lumaMax - lumaMin) / 255f).coerceIn(0f, 1f)
+                                            val centerBias = ((centerSum.toFloat() / maxOf(1, centerCnt)) / 255f)
+                                            val rms = sqrt(lumaSqSum / totalCnt).toFloat()
+                                            floatArrayOf(meanLuma * scale, contrast * scale, centerBias * scale, rms * scale)
+                                        }
+                                        "patch_grid" -> {
+                                            val f0 = ((q0.toFloat() / maxOf(1, c0)) / 255f) * scale
+                                            val f1 = ((q1.toFloat() / maxOf(1, c1)) / 255f) * scale
+                                            val f2 = ((q2.toFloat() / maxOf(1, c2)) / 255f) * scale
+                                            val f3 = ((q3.toFloat() / maxOf(1, c3)) / 255f) * scale
+                                            val center = ((centerSum.toFloat() / maxOf(1, centerCnt)) / 255f) * scale
+                                            val contrast = ((lumaMax - lumaMin) / 255f) * scale
+                                            floatArrayOf(f0, f1, f2, f3, center, contrast)
+                                        }
+                                        else -> floatArrayOf(
+                                            ((q0.toFloat() / maxOf(1, c0)) / 255f) * scale,
+                                            ((q1.toFloat() / maxOf(1, c1)) / 255f) * scale,
+                                            ((q2.toFloat() / maxOf(1, c2)) / 255f) * scale,
+                                            ((q3.toFloat() / maxOf(1, c3)) / 255f) * scale
+                                        )
+                                    }
                                     onFeaturesExtracted(features)
                                 }
                             } finally {
@@ -1188,7 +1574,7 @@ private fun CameraXAnalyzerPreview(
             modifier = Modifier.fillMaxSize()
         )
         Text(
-            text = "CAMERAX Y-PLANE -> EXECUTORCH",
+            text = "CAMERAX (${imageColorMode.uppercase(Locale.US)}) -> EXECUTORCH",
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
             color = CyanVulkan,
             modifier = Modifier
@@ -1200,17 +1586,31 @@ private fun CameraXAnalyzerPreview(
     }
 }
 
-private fun extractBitmapFeatures(bitmap: Bitmap): FloatArray {
+private fun extractBitmapFeatures(
+    bitmap: Bitmap,
+    scale: Float = 1.0f,
+    colorMode: String = "luma_quads"
+): FloatArray {
     var rSum = 0.0
     var gSum = 0.0
     var bSum = 0.0
     var lumaSqSum = 0.0
+    var q0 = 0.0
+    var q1 = 0.0
+    var q2 = 0.0
+    var q3 = 0.0
+    var c0 = 0
+    var c1 = 0
+    var c2 = 0
+    var c3 = 0
     var count = 0
 
-    val stepX = maxOf(1, bitmap.width / 32)
-    val stepY = maxOf(1, bitmap.height / 32)
-    for (y in 0 until bitmap.height step stepY) {
-        for (x in 0 until bitmap.width step stepX) {
+    val w = bitmap.width
+    val h = bitmap.height
+    val stepX = maxOf(1, w / 32)
+    val stepY = maxOf(1, h / 32)
+    for (y in 0 until h step stepY) {
+        for (x in 0 until w step stepX) {
             val px = bitmap.getPixel(x, y)
             val r = ((px shr 16) and 0xFF) / 255.0
             val g = ((px shr 8) and 0xFF) / 255.0
@@ -1220,19 +1620,41 @@ private fun extractBitmapFeatures(bitmap: Bitmap): FloatArray {
             gSum += g
             bSum += b
             lumaSqSum += luma * luma
+            when {
+                y < h / 2 && x < w / 2 -> { q0 += luma; c0++ }
+                y < h / 2 && x >= w / 2 -> { q1 += luma; c1++ }
+                y >= h / 2 && x < w / 2 -> { q2 += luma; c2++ }
+                else -> { q3 += luma; c3++ }
+            }
             count++
         }
     }
     val n = maxOf(1, count)
-    return floatArrayOf(
-        ((rSum / n) * 7.5).toFloat(),
-        ((gSum / n) * 5.0).toFloat(),
-        ((bSum / n) * 6.5).toFloat(),
-        (sqrt(lumaSqSum / n) * 3.0).toFloat()
-    )
+    return when (colorMode) {
+        "rgb_luma" -> floatArrayOf(
+            ((rSum / n) * scale).toFloat(),
+            ((gSum / n) * scale).toFloat(),
+            ((bSum / n) * scale).toFloat(),
+            (sqrt(lumaSqSum / n) * scale).toFloat()
+        )
+        "patch_grid" -> floatArrayOf(
+            ((q0 / maxOf(1, c0)) * scale).toFloat(),
+            ((q1 / maxOf(1, c1)) * scale).toFloat(),
+            ((q2 / maxOf(1, c2)) * scale).toFloat(),
+            ((q3 / maxOf(1, c3)) * scale).toFloat(),
+            ((rSum / n) * scale).toFloat(),
+            ((bSum / n) * scale).toFloat()
+        )
+        else -> floatArrayOf(
+            ((q0 / maxOf(1, c0)) * scale).toFloat(),
+            ((q1 / maxOf(1, c1)) * scale).toFloat(),
+            ((q2 / maxOf(1, c2)) * scale).toFloat(),
+            ((q3 / maxOf(1, c3)) * scale).toFloat()
+        )
+    }
 }
 
-private fun computeAudioBands(samples: ShortArray, count: Int): FloatArray {
+private fun computeAudioBands(samples: ShortArray, count: Int, gain: Float = 1.0f): FloatArray {
     if (count <= 1) return floatArrayOf(0.08f, 0.08f, 0.08f, 0.08f)
 
     var sqSum = 0.0
@@ -1260,11 +1682,12 @@ private fun computeAudioBands(samples: ShortArray, count: Int): FloatArray {
     val avgDelta = (lowDiffSum / count).toFloat()
     val zcr = (zeroCrossings.toFloat() / count).coerceIn(0f, 1f)
     val peakNorm = (peak / 32768f).coerceIn(0f, 1f)
+    val g = gain.coerceIn(0.2f, 10.0f)
 
     return floatArrayOf(
-        (rms * 4.5f).coerceIn(0.08f, 1.0f),
-        (avgDelta * 5.0f).coerceIn(0.08f, 1.0f),
-        (zcr * 2.5f).coerceIn(0.08f, 1.0f),
-        peakNorm.coerceIn(0.08f, 1.0f)
+        (rms * 4.5f * g).coerceIn(0.05f, 1.0f),
+        (avgDelta * 5.0f * g).coerceIn(0.05f, 1.0f),
+        (zcr * 2.5f * g).coerceIn(0.05f, 1.0f),
+        (peakNorm * g).coerceIn(0.05f, 1.0f)
     )
 }

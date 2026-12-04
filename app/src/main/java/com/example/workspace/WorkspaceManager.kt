@@ -433,37 +433,50 @@ import torch.nn as nn
 from executorch.exir import to_edge_transform_and_lower
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
 
-class CharLMNet(nn.Module):
-    def __init__(self, context_vocab_dim=120, hidden_dim=64, vocab_size=30):
+class ModularNet(nn.Module):
+    def __init__(self, input_dim=16, hidden_dim=32, output_dim=4):
         super().__init__()
-        self.linear1 = nn.Linear(context_vocab_dim, hidden_dim)
+        self.linear1 = nn.Linear(input_dim, hidden_dim)
         self.relu = nn.ReLU()
-        self.linear2 = nn.Linear(hidden_dim, vocab_size)
+        self.linear2 = nn.Linear(hidden_dim, output_dim)
 
     def forward(self, x):
         return self.linear2(self.relu(self.linear1(x)))
 
 if __name__ == "__main__":
-    model = CharLMNet().eval()
-    exported = torch.export.export(model, (torch.randn(1, 120),))
+    model = ModularNet().eval()
+    exported = torch.export.export(model, (torch.randn(1, 16),))
     edge = to_edge_transform_and_lower(exported, partitioner=[VulkanPartitioner()])
-    print("Generative CharLM lowered for Vulkan successfully")
+    print("ModularNet lowered for Vulkan successfully")
 """.trimIndent()
 
             lower.endsWith(".json") -> """
 {
-  "project_name": "custom_charlm_pipeline",
+  "project_name": "custom_pipeline",
+  "task": "tabular_classification",
   "model": {
-    "architecture": "CharLMGenerator",
-    "input_dim": 120,
-    "hidden_dim": 64,
-    "output_dim": 30,
+    "architecture": "ModularNet",
+    "input_dim": 4,
+    "hidden_dim": 16,
+    "output_dim": 3,
+    "feature_min": 0.0,
+    "feature_max": 1.0,
+    "class_labels": ["Class A", "Class B", "Class C"],
     "target_backend": "vulkan"
   },
   "training": {
-    "epochs": 35,
+    "epochs": 25,
     "batch_size": 16,
-    "learning_rate": 0.08
+    "learning_rate": 0.05
+  },
+  "validation": {
+    "target_accuracy": 0.80,
+    "max_eval_samples": 0
+  },
+  "inference": {
+    "default_mode": "manual",
+    "top_k": 5,
+    "confidence_threshold": 0.50
   },
   "remote_export": {
     "host": "http://10.0.2.2:8000"
@@ -472,21 +485,32 @@ if __name__ == "__main__":
 """.trimIndent()
 
             lower.endsWith(".yaml") || lower.endsWith(".yml") -> """
-project_name: custom_charlm_pipeline
+project_name: custom_pipeline
+task: tabular_classification
 model:
-  architecture: CharLMGenerator
-  input_dim: 120
-  hidden_dim: 64
-  output_dim: 30
+  architecture: ModularNet
+  input_dim: 4
+  hidden_dim: 16
+  output_dim: 3
+  feature_min: 0.0
+  feature_max: 1.0
+  class_labels: [Class A, Class B, Class C]
   target_backend: vulkan
 training:
-  epochs: 35
+  epochs: 25
   batch_size: 16
-  learning_rate: 0.08
+  learning_rate: 0.05
+validation:
+  target_accuracy: 0.80
+  max_eval_samples: 0
+inference:
+  default_mode: manual
+  top_k: 5
+  confidence_threshold: 0.50
 """.trimIndent()
 
             lower.endsWith(".csv") || folder == WorkspaceFolder.DATASETS ->
-                "sentence,topic\n\"hello world.\",greetings\n\"on device generative models learn fast.\",ml\n\"tiny neural layers predict letter by letter.\",ml\n"
+                "f0,f1,f2,f3,label\n0.10,0.25,0.80,0.15,0\n0.55,0.48,0.52,0.50,1\n0.88,0.91,0.12,0.85,2\n"
 
             else -> ""
         }

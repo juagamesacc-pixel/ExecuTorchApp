@@ -24,12 +24,17 @@ Every project lives in its own isolated folder at `/storage/emulated/0/ExecuLab/
   - During training or validation, ExecuLab automatically converts sentence corpora into sliding 4-character windows for the native C++17 trainer.
 
 - **`configs/` (`.json`, `.yaml`)**
-  - Defines model topology (`input_dim`, `hidden_dim`, `output_dim`, `target_backend`), SGD hyperparameters (`epochs`, `batch_size`, `learning_rate`), and remote export host.
-  - Clicking **Apply** on a `.json` config syncs hyperparameters to **Train & Test** and rebuilds a matching trainable `ET12` `.pte` if dimensions changed.
+  - Drives the interactive **Train & Test**, **Validation**, and **Inference** UI automatically:
+    - `task`: `"text_generation"`, `"image_vision"`, `"audio_spectrum"`, or `"tabular_classification"`
+    - `model`: `architecture`, `input_dim`, `hidden_dim`, `output_dim`, `vocab`, `class_labels`, `feature_names`, `feature_min` / `feature_max`, `target_backend`
+    - `training`: `dataset`, `epochs`, `batch_size`, `learning_rate`
+    - `validation`: `dataset`, `target_accuracy`, `max_eval_samples`
+    - `inference`: `default_mode`, `top_k`, `confidence_threshold`, plus task-specific keys (`temperature`, `max_tokens`, `seed_prompt` / `image_scale`, `color_mode`, `sample_interval_ms` / `audio_gain`, `sample_rate_hz`, `frame_size`)
+  - Clicking **Apply** on a `.json` or `.yaml` config syncs hyperparameters and inference controls immediately and rebuilds a matching trainable `ET12` `.pte` if model dimensions changed.
 
 - **`scripts/` (`.py`, `.txt`, `.md`)**
   - `preprocess_data.py`: Converts `../datasets/sentences_train.csv` into an explicit numeric CSV `../datasets/char_windows_train.csv`.
-  - `export_vulkan.py`: Defines `CharLMGenerator` (`nn.Linear`) and lowers via `torch.export` + `VulkanPartitioner`.
+  - `export_vulkan.py`: Defines the PyTorch module (`nn.Linear`) and lowers via `torch.export` + `VulkanPartitioner`.
   - **Run**: Executes inside the script's directory via Chaquopy Python 3.11 (so `../datasets/...` works seamlessly).
   - **Export .pte**: Uses AST inspection to build a matching trainable `ET12` `.pte` on-device (or via your configured Remote PyTorch Export Bridge).
 
@@ -51,10 +56,11 @@ Every project lives in its own isolated folder at `/storage/emulated/0/ExecuLab/
 
 ---
 
-## 4. Generative ML Baking Recipe
+## 4. Quick Workflow Recipe
 
-1. **Edit Sentences**: Inspect or expand `datasets/sentences_train.csv` (or ask the **AI Assistant FAB** to add sentences or create `sentences_val.csv`).
-2. **Preprocess (Optional)**: Open `scripts/preprocess_data.py` and tap **Run** to inspect the encoded sliding character windows.
-3. **Train On-Device**: Open **Train & Test**, verify `charlm_generator.pte` and `sentences_train.csv` are selected, and tap **Train On-Device** (~1 second for 35 epochs). Watch loss drop from `~3.4` to `< 0.5`!
-4. **Validate Perplexity/Accuracy**: Tap **Evaluate Set** on `sentences_val.csv`.
-5. **Generate Letter-by-Letter**: Open **Inference -> Text Gen**, enter a prompt seed like `"tiny neural "` or `"hello "`, pick temperature (`Greedy` or `0.35`), and tap **Generate Letters** to watch ExecuTorch sample character-by-character live!
+1. **Configure**: Edit `configs/pipeline_config.json` (or `.yaml`) to declare your `task`, `model`, `training`, `validation`, and `inference` parameters—UI controls adapt automatically.
+2. **Prepare Dataset**: Add CSV data in `datasets/` (or ask the **AI Assistant FAB** to generate/augment datasets matching your config).
+3. **Train On-Device**: Open **Train & Test**, adjust epochs, learning rate, batch size, or validation target directly, and tap **Train On-Device**.
+4. **Validate**: Tap **Evaluate Set** against your held-out validation CSV and config target accuracy.
+5. **Run Inference**: Open **Inference**—input controls, labels, top-K outputs, camera/audio/sequence parameters all adapt live to your active config!
+

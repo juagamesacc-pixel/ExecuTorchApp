@@ -6,39 +6,52 @@ import kotlin.math.ln
 import kotlin.random.Random
 
 object CharSequenceCodec {
-    const val VOCAB = " abcdefghijklmnopqrstuvwxyz.,\n"
-    const val VOCAB_SIZE = VOCAB.length // 30
+    const val DEFAULT_VOCAB = " abcdefghijklmnopqrstuvwxyz.,\n"
+    const val VOCAB = DEFAULT_VOCAB
+    const val VOCAB_SIZE = DEFAULT_VOCAB.length // 30
 
-    private val CHAR_TO_ID: Map<Char, Int> = buildMap {
-        VOCAB.forEachIndexed { idx, ch -> put(ch, idx) }
+    fun resolveVocab(customVocab: String?): String {
+        return if (customVocab.isNullOrEmpty()) DEFAULT_VOCAB else customVocab
     }
 
-    fun isGenerativeCharModel(meta: ModelMetadata?): Boolean {
+    private fun buildCharMap(vocab: String): Map<Char, Int> {
+        return buildMap(vocab.length) {
+            vocab.forEachIndexed { idx, ch ->
+                if (!containsKey(ch)) put(ch, idx)
+            }
+        }
+    }
+
+    fun isGenerativeCharModel(meta: ModelMetadata?, customVocab: String? = null): Boolean {
         if (meta == null) return false
-        return meta.outputDim == VOCAB_SIZE &&
-            meta.inputDim >= VOCAB_SIZE &&
-            meta.inputDim % VOCAB_SIZE == 0
+        val vocab = resolveVocab(customVocab)
+        return meta.outputDim == vocab.length &&
+            meta.inputDim >= vocab.length &&
+            meta.inputDim % vocab.length == 0
     }
 
-    fun contextLengthFor(meta: ModelMetadata?): Int {
-        val inDim = meta?.inputDim ?: (4 * VOCAB_SIZE)
-        return (inDim / VOCAB_SIZE).coerceIn(1, 16)
+    fun contextLengthFor(meta: ModelMetadata?, customVocab: String? = null): Int {
+        val vocab = resolveVocab(customVocab)
+        val inDim = meta?.inputDim ?: (4 * vocab.length)
+        return (inDim / vocab.length).coerceIn(1, 16)
     }
 
-    fun charForId(id: Int): Char {
-        return VOCAB.getOrElse(id) { ' ' }
+    fun charForId(id: Int, customVocab: String? = null): Char {
+        val vocab = resolveVocab(customVocab)
+        return vocab.getOrElse(id) { vocab.firstOrNull() ?: ' ' }
     }
 
-    fun displayToken(id: Int): String {
-        return when (val ch = charForId(id)) {
+    fun displayToken(id: Int, customVocab: String? = null): String {
+        return when (val ch = charForId(id, customVocab)) {
             ' ' -> "␣ (space)"
             '\n' -> "↵ (newline)"
+            '\t' -> "⇥ (tab)"
             else -> "'$ch'"
         }
     }
 
     /**
-     * Returns true when [file] contains human-readable sentences (CSV or TXT) rather than
+     * Returns true when [file] contains human-readable text sequences (CSV or TXT) rather than
      * purely numeric (inputDim + 1) feature vectors.
      */
     fun isSentenceTextFile(file: File, expectedInputDim: Int): Boolean {
@@ -59,7 +72,6 @@ object CharSequenceCodec {
             return true
         }
 
-        // Check if rows look like numeric feature vectors
         val candidateRows = if (lines.size > 1) lines.drop(1) else lines
         val numericMatch = candidateRows.any { row ->
             val parts = row.split(",")
@@ -69,48 +81,69 @@ object CharSequenceCodec {
         return !numericMatch
     }
 
-    /**
-     * Parses either plain lines or a CSV whose first column holds sentence text
-     * (handling double-quoted CSV strings) and writes sliding character windows
-     * into [destNumericCsv] matching [contextLen] * 30 input dims + 1 label.
-     */
+    fun extractQuickPromptsFromDataset(sourceFile: File, maxPrompts: Int = 5): List<String> {
+        val sentences = extractSentencesFromFile(sourceFile)
+        if (sentences.isEmpty()) return emptyList()
+        val prompts = LinkedHashSet<String>()
+        for (raw in sentences) {
+            val clean = raw.trim().lowercase()
+            if (clean.length < 4) continue
+            val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val prefix = when {
+                words.size >= 2 && (words[0].length + words[1].length + 2) <= 16 ->
+                    "${words[0]} ${words[1]} "
+                else -> clean.take(8)
+            }
+            if (prefix.length >= 3) {
+                prompts.add(prefix)
+            }
+            if (prompts.size >= maxPrompts) break
+        }
+        return prompts.toList()
+    }
+
     fun encodeSentenceDatasetToCsv(
         sourceFile: File,
         destNumericCsv: File,
-        contextLen: Int
+        contextLen: Int,
+        customVocab: String? = null
     ): Int {
+        val vocab = resolveVocab(customVocab)
+        val charToId = buildCharMap(vocab)
         val sentences = extractSentencesFromFile(sourceFile)
         if (sentences.isEmpty()) return 0
 
         destNumericCsv.parentFile?.let { if (!it.exists()) it.mkdirs() }
 
         val ctx = contextLen.coerceIn(1, 16)
-        val inDim = ctx * VOCAB_SIZE
+        val vLen = vocab.length
+        val inDim = ctx * vLen
         var sampleCount = 0
+        val padChar = vocab.firstOrNull() ?: ' '
+        val endChar = if ('\n' in charToId) '\n' else padChar
 
         destNumericCsv.bufferedWriter().use { writer ->
-            // Write compact header
             val headerCols = (0 until inDim).joinToString(",") { "f$it" }
             writer.write("$headerCols,target_id\n")
 
-            val padPrefix = " ".repeat(ctx)
+            val padPrefix = padChar.toString().repeat(ctx)
             val rowBuf = IntArray(inDim)
 
             for (rawSentence in sentences) {
-                val clean = normalizeSentenceForVocab(rawSentence)
+                val clean = normalizeSentenceForVocab(rawSentence, vocab)
                 if (clean.isEmpty()) continue
-                val padded = "$padPrefix$clean\n"
+                val padded = "$padPrefix$clean$endChar"
                 for (i in ctx until padded.length) {
-                    val targetId = CHAR_TO_ID[padded[i]] ?: continue
+                    val targetId = charToId[padded[i]] ?: continue
                     rowBuf.fill(0)
                     var validWindow = true
                     for (pos in 0 until ctx) {
-                        val cId = CHAR_TO_ID[padded[i - ctx + pos]]
+                        val cId = charToId[padded[i - ctx + pos]]
                         if (cId == null) {
                             validWindow = false
                             break
                         }
-                        rowBuf[pos * VOCAB_SIZE + cId] = 1
+                        rowBuf[pos * vLen + cId] = 1
                     }
                     if (validWindow) {
                         val sb = StringBuilder(inDim * 2 + 6)
@@ -148,7 +181,6 @@ object CharSequenceCodec {
         if (!line.startsWith("\"")) {
             val commaIdx = line.indexOf(',')
             return if (commaIdx >= 0 && !line.endsWith(",")) {
-                // Only treat comma as CSV delimiter if second column looks like a category tag or if explicitly CSV formatted
                 val candidateSentence = line.substring(0, commaIdx)
                 if (candidateSentence.any { it.isLetter() }) candidateSentence else line
             } else {
@@ -174,13 +206,15 @@ object CharSequenceCodec {
         return sb.toString()
     }
 
-    fun normalizeSentenceForVocab(raw: String): String {
+    fun normalizeSentenceForVocab(raw: String, vocab: String = DEFAULT_VOCAB): String {
+        val charToId = buildCharMap(vocab)
+        val hasSpace = ' ' in charToId
         val sb = StringBuilder(raw.length)
         var lastWasSpace = false
         for (ch in raw.lowercase()) {
             val mapped = when {
-                ch in CHAR_TO_ID -> ch
-                ch == '\r' || ch == '\t' -> ' '
+                ch in charToId -> ch
+                (ch == '\r' || ch == '\t') && hasSpace -> ' '
                 else -> continue
             }
             if (mapped == ' ') {
@@ -194,15 +228,19 @@ object CharSequenceCodec {
         return sb.toString().trim()
     }
 
-    fun encodeContextWindow(seedText: String, contextLen: Int): FloatArray {
+    fun encodeContextWindow(seedText: String, contextLen: Int, customVocab: String? = null): FloatArray {
+        val vocab = resolveVocab(customVocab)
+        val charToId = buildCharMap(vocab)
+        val vLen = vocab.length
         val ctx = contextLen.coerceIn(1, 16)
-        val inDim = ctx * VOCAB_SIZE
+        val inDim = ctx * vLen
         val result = FloatArray(inDim)
-        val clean = seedText.lowercase().map { if (it in CHAR_TO_ID) it else ' ' }.joinToString("")
-        val padded = (" ".repeat(ctx) + clean).takeLast(ctx)
+        val padChar = vocab.firstOrNull() ?: ' '
+        val clean = seedText.lowercase().map { if (it in charToId) it else padChar }.joinToString("")
+        val padded = (padChar.toString().repeat(ctx) + clean).takeLast(ctx)
         for (pos in 0 until ctx) {
-            val cId = CHAR_TO_ID[padded[pos]] ?: 0
-            result[pos * VOCAB_SIZE + cId] = 1.0f
+            val cId = charToId[padded[pos]] ?: 0
+            result[pos * vLen + cId] = 1.0f
         }
         return result
     }

@@ -11,6 +11,8 @@ import com.example.engine.ExecuTorchNativeEngine
 import com.example.engine.HardwareTelemetry
 import com.example.engine.InferenceOutput
 import com.example.engine.ModelMetadata
+import com.example.engine.ModelTaskType
+import com.example.engine.PipelineConfig
 import com.example.python.PythonExportBridge
 import com.example.python.ValidationResult
 import com.example.workspace.WorkspaceFile
@@ -57,11 +59,11 @@ enum class InspectorSheetType {
 }
 
 enum class InferenceInputMode(val label: String) {
-    TEXT_GENERATE("Text Gen"),
     MANUAL("Manual Tensor"),
     CSV_BATCH("CSV Batch"),
-    CAMERA("Live Camera"),
-    AUDIO("Audio Spectrum")
+    CAMERA("Vision / Cam"),
+    AUDIO("Audio / Signal"),
+    TEXT_GENERATE("Sequence Gen")
 }
 
 data class EpochMetric(
@@ -125,19 +127,23 @@ data class ExecuLabUiState(
     val remoteHost: String = "http://10.0.2.2:8000",
     val modelsList: List<WorkspaceFile> = emptyList(),
     val datasetsList: List<WorkspaceFile> = emptyList(),
+    val configsList: List<WorkspaceFile> = emptyList(),
+    val selectedConfigFile: WorkspaceFile? = null,
+    val activeConfig: PipelineConfig = PipelineConfig(),
+    val configDirtyFromUi: Boolean = false,
     val selectedTrainingModel: WorkspaceFile? = null,
     val selectedDataset: WorkspaceFile? = null,
     val selectedValDataset: WorkspaceFile? = null,
-    val epochs: Int = 35,
-    val learningRate: Float = 0.08f,
+    val epochs: Int = 25,
+    val learningRate: Float = 0.05f,
     val batchSize: Int = 16,
     val isTraining: Boolean = false,
     val epochMetrics: List<EpochMetric> = emptyList(),
     val validationSummary: ValidationSummary? = null,
     val selectedInferenceModel: WorkspaceFile? = null,
-    val inputMode: InferenceInputMode = InferenceInputMode.TEXT_GENERATE,
-    val manualInputs: List<Float> = List(120) { 0.0f },
-    val textPromptSeed: String = "tiny neural ",
+    val inputMode: InferenceInputMode = InferenceInputMode.MANUAL,
+    val manualInputs: List<Float> = List(4) { 0.5f },
+    val textPromptSeed: String = "",
     val generatedTextOutput: String = "",
     val generationTemperature: Float = 0.25f,
     val generationMaxChars: Int = 72,
@@ -426,6 +432,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val checkpoints = workspaceManager.listFiles(project, WorkspaceFolder.CHECKPOINTS)
         val allModels = models + checkpoints
         val datasets = workspaceManager.listFiles(project, WorkspaceFolder.DATASETS)
+        val configs = workspaceManager.listFiles(project, WorkspaceFolder.CONFIGS).filter {
+            it.name.endsWith(".json", ignoreCase = true) ||
+                it.name.endsWith(".yaml", ignoreCase = true) ||
+                it.name.endsWith(".yml", ignoreCase = true)
+        }
 
         val defaultModel = if (chosenFile?.isBinary == true && allModels.any { it.file.absolutePath == chosenFile.file.absolutePath }) {
             chosenFile
@@ -444,19 +455,49 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             null
         }
 
+        val primaryConfigFile = if (chosenFile != null && chosenFile.folder == WorkspaceFolder.CONFIGS && configs.any { it.file.absolutePath == chosenFile.file.absolutePath }) {
+            chosenFile
+        } else {
+            configs.find { it.name.equals("pipeline_config.json", ignoreCase = true) } ?: configs.firstOrNull()
+        }
+
+        val rawParsedConfig = primaryConfigFile?.let {
+            PipelineConfig.fromConfigFile(it.file, defaultMeta)
+        } ?: PipelineConfig(
+            projectName = project.name,
+            taskType = if (defaultMeta != null && CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
+                ModelTaskType.TEXT_GENERATION
+            } else {
+                ModelTaskType.TABULAR_CLASSIFICATION
+            },
+            inputDim = defaultMeta?.inputDim ?: 4,
+            hiddenDim = defaultMeta?.hiddenDim ?: 16,
+            outputDim = defaultMeta?.outputDim ?: 3
+        )
+
         val trainDataset = if (chosenFile != null && chosenFile.folder == WorkspaceFolder.DATASETS) {
             chosenFile
         } else {
-            datasets.firstOrNull { it.name.contains("train", ignoreCase = true) } ?: datasets.firstOrNull()
+            rawParsedConfig.trainDatasetName?.let { cfgTrain ->
+                datasets.find { it.name.equals(cfgTrain, ignoreCase = true) }
+            } ?: datasets.firstOrNull { it.name.contains("train", ignoreCase = true) } ?: datasets.firstOrNull()
         }
-        val valDataset = datasets.firstOrNull { it.name.contains("val", ignoreCase = true) } ?: datasets.lastOrNull()
+        val valDataset = rawParsedConfig.valDatasetName?.let { cfgVal ->
+            datasets.find { it.name.equals(cfgVal, ignoreCase = true) }
+        } ?: datasets.firstOrNull { it.name.contains("val", ignoreCase = true) } ?: datasets.lastOrNull()
 
-        val defaultInputDim = defaultMeta?.inputDim ?: 120
-        val defaultInputMode = if (CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
-            InferenceInputMode.TEXT_GENERATE
+        val resolvedPrompts = if (rawParsedConfig.quickPrompts.isNotEmpty()) {
+            rawParsedConfig.quickPrompts
+        } else if (rawParsedConfig.taskType == ModelTaskType.TEXT_GENERATION && trainDataset != null) {
+            CharSequenceCodec.extractQuickPromptsFromDataset(trainDataset.file)
         } else {
-            InferenceInputMode.MANUAL
+            emptyList()
         }
+        val resolvedConfig = rawParsedConfig.copy(quickPrompts = resolvedPrompts)
+        val initialSeed = resolvedConfig.seedPrompt.ifEmpty { resolvedPrompts.firstOrNull() ?: "" }
+
+        val defaultInputDim = defaultMeta?.inputDim ?: resolvedConfig.inputDim
+        val defaultInputMode = resolvedConfig.resolvedDefaultMode(defaultMeta)
 
         _uiState.update { state ->
             state.copy(
@@ -475,13 +516,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 isExporting = false,
                 modelsList = allModels,
                 datasetsList = datasets,
+                configsList = configs,
+                selectedConfigFile = primaryConfigFile,
+                activeConfig = resolvedConfig,
+                configDirtyFromUi = false,
+                preferredBackend = resolvedConfig.targetBackend,
+                remoteHost = resolvedConfig.remoteHost,
                 selectedTrainingModel = defaultModel,
                 selectedInferenceModel = defaultModel,
                 selectedDataset = trainDataset,
                 selectedValDataset = valDataset,
+                epochs = resolvedConfig.epochs,
+                learningRate = resolvedConfig.learningRate,
+                batchSize = resolvedConfig.batchSize,
                 inputMode = defaultInputMode,
-                manualInputs = resizedManualInputs(emptyList(), defaultInputDim),
+                manualInputs = resizedManualInputs(emptyList(), defaultInputDim, resolvedConfig, initialSeed),
+                textPromptSeed = initialSeed,
                 generatedTextOutput = "",
+                generationTemperature = resolvedConfig.temperature,
+                generationMaxChars = resolvedConfig.maxTokens,
                 isGeneratingText = false,
                 generatedCharsCount = 0,
                 isTraining = false,
@@ -500,12 +553,12 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 currentTab = if (targetFile != null) AppTab.WORKSPACE else state.currentTab,
                 inspectorSheet = InspectorSheetType.NONE,
                 isFileSliderOpen = if (targetFile != null) false else state.isFileSliderOpen,
-                notificationMessage = "Active project: ${project.name}"
+                notificationMessage = "Active project: ${project.name} (${resolvedConfig.taskType.label})"
             )
         }
 
         if (defaultModel != null) {
-            if (CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
+            if (defaultInputMode == InferenceInputMode.TEXT_GENERATE && resolvedConfig.isGenerativeCapable(defaultMeta)) {
                 previewNextCharForSeed()
             } else {
                 runManualInference()
@@ -709,7 +762,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val file = _uiState.value.selectedFile ?: return
         if (file.isBinary || file.projectName != project.name) return
         viewModelScope.launch(Dispatchers.IO) {
-            val success = workspaceManager.writeFile(file, _uiState.value.editorText)
+            val savedBody = _uiState.value.editorText
+            val success = workspaceManager.writeFile(file, savedBody)
             if (success) {
                 val updatedList = workspaceManager.listFiles(project, file.folder)
                 val updatedFile = updatedList.find { it.name == file.name } ?: file
@@ -721,21 +775,39 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                         notificationMessage = "Saved ${project.name}/${file.folder.dirName}/${file.name}"
                     )
                 }
+                if (file.folder == WorkspaceFolder.CONFIGS && isConfigFileName(file.name)) {
+                    syncUiWithParsedConfig(updatedFile, savedBody, buildModelIfDimsDiffer = false)
+                }
                 refreshModelAndDatasetLists()
                 refreshCrossProjectIndex()
             }
         }
     }
 
-    private fun resizedManualInputs(existing: List<Float>, targetDim: Int): List<Float> {
+    private fun isConfigFileName(name: String): Boolean {
+        return name.endsWith(".json", ignoreCase = true) ||
+            name.endsWith(".yaml", ignoreCase = true) ||
+            name.endsWith(".yml", ignoreCase = true)
+    }
+
+    private fun resizedManualInputs(
+        existing: List<Float>,
+        targetDim: Int,
+        config: PipelineConfig = _uiState.value.activeConfig,
+        seedOverride: String? = null
+    ): List<Float> {
         val safeDim = targetDim.coerceIn(1, 512)
         if (existing.size == safeDim) return existing
-        if (safeDim >= CharSequenceCodec.VOCAB_SIZE && safeDim % CharSequenceCodec.VOCAB_SIZE == 0) {
-            val seed = _uiState.value.textPromptSeed.ifEmpty { "tiny" }
-            val encoded = CharSequenceCodec.encodeContextWindow(seed, safeDim / CharSequenceCodec.VOCAB_SIZE)
+        val vocab = config.effectiveVocab
+        if (config.taskType == ModelTaskType.TEXT_GENERATION &&
+            safeDim >= vocab.length && safeDim % vocab.length == 0
+        ) {
+            val seed = (seedOverride ?: _uiState.value.textPromptSeed).ifEmpty { " " }
+            val encoded = CharSequenceCodec.encodeContextWindow(seed, safeDim / vocab.length, vocab)
             return encoded.toList()
         }
-        return List(safeDim) { idx -> existing.getOrElse(idx) { 0.25f } }
+        val mid = ((config.featureMin + config.featureMax) * 0.5f)
+        return List(safeDim) { idx -> existing.getOrElse(idx) { mid } }
     }
 
     fun expandPathConstantsInEditor() {
@@ -765,96 +837,191 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     fun applyConfigToStudio() {
         val project = _uiState.value.activeProject ?: return
         val file = _uiState.value.selectedFile ?: return
+        if (!isConfigFileName(file.name)) return
         val text = workspaceManager.expandPathConstantsInText(_uiState.value.editorText, project)
-        if (!file.name.endsWith(".json", ignoreCase = true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            syncUiWithParsedConfig(file, text, buildModelIfDimsDiffer = true)
+        }
+    }
 
-        try {
-            val obj = JSONObject(text)
-            val modelObj = obj.optJSONObject("model")
-            val trainObj = obj.optJSONObject("training")
-            val exportObj = obj.optJSONObject("remote_export")
+    fun selectActiveConfigFile(file: WorkspaceFile) {
+        if (file.projectName != _uiState.value.activeProject?.name) {
+            requestOpenFileAcrossProjects(file)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = workspaceManager.readFile(file)
+            syncUiWithParsedConfig(file, text, buildModelIfDimsDiffer = false)
+        }
+    }
 
-            val newEpochs = trainObj?.optInt("epochs", _uiState.value.epochs) ?: _uiState.value.epochs
-            val newLr = trainObj?.optDouble("learning_rate", _uiState.value.learningRate.toDouble())?.toFloat()
-                ?: _uiState.value.learningRate
-            val newBatch = trainObj?.optInt("batch_size", _uiState.value.batchSize) ?: _uiState.value.batchSize
-            val newBackend = modelObj?.optString("target_backend", _uiState.value.preferredBackend)
-                ?: _uiState.value.preferredBackend
-            val newHost = exportObj?.optString("host", _uiState.value.remoteHost) ?: _uiState.value.remoteHost
+    private suspend fun syncUiWithParsedConfig(
+        configFile: WorkspaceFile,
+        rawText: String,
+        buildModelIfDimsDiffer: Boolean
+    ) {
+        val project = _uiState.value.activeProject ?: return
+        val curMeta = _uiState.value.inspectedBinaryMetadata
+        val parsed = PipelineConfig.parse(rawText, configFile.name, curMeta)
 
-            val hasArchDims = modelObj != null &&
-                (modelObj.has("input_dim") || modelObj.has("hidden_dim") || modelObj.has("output_dim"))
-            val cfgInDim = modelObj?.optInt("input_dim", 120)?.coerceIn(1, 512) ?: 120
-            val cfgHidDim = modelObj?.optInt("hidden_dim", 64)?.coerceIn(2, 512) ?: 64
-            val cfgOutDim = modelObj?.optInt("output_dim", 30)?.coerceIn(2, 256) ?: 30
-            val baseModelName = obj.optString("project_name", "configured")
-                .trim()
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .ifEmpty { "configured" } + "_model.pte"
+        val datasets = _uiState.value.datasetsList
+        val matchedTrainDs = parsed.trainDatasetName?.let { name ->
+            datasets.find { it.name.equals(name, ignoreCase = true) }
+        } ?: _uiState.value.selectedDataset
+        val matchedValDs = parsed.valDatasetName?.let { name ->
+            datasets.find { it.name.equals(name, ignoreCase = true) }
+        } ?: _uiState.value.selectedValDataset
 
-            viewModelScope.launch(Dispatchers.IO) {
-                var builtModel: WorkspaceFile? = null
-                var builtMeta = _uiState.value.inspectedBinaryMetadata
-                if (hasArchDims) {
-                    val curTrainMeta = _uiState.value.selectedTrainingModel?.let {
-                        ExecuTorchNativeEngine.loadModelFile(it.file.absolutePath)
-                    }
-                    val dimsDiffer = curTrainMeta == null ||
-                        !curTrainMeta.isTrainable ||
-                        curTrainMeta.inputDim != cfgInDim ||
-                        curTrainMeta.hiddenDim != cfgHidDim ||
-                        curTrainMeta.outputDim != cfgOutDim
-                    if (dimsDiffer) {
-                        builtModel = exportBridge.buildTrainableEt12Model(
-                            project = project,
-                            modelName = baseModelName,
-                            inputDim = cfgInDim,
-                            hiddenDim = cfgHidDim,
-                            outputDim = cfgOutDim
-                        )
-                        if (builtModel != null) {
-                            builtMeta = ExecuTorchNativeEngine.loadModelFile(builtModel.file.absolutePath)
-                        }
-                    }
+        val quickPrompts = if (parsed.quickPrompts.isNotEmpty()) {
+            parsed.quickPrompts
+        } else if (parsed.taskType == ModelTaskType.TEXT_GENERATION && matchedTrainDs != null) {
+            CharSequenceCodec.extractQuickPromptsFromDataset(matchedTrainDs.file)
+        } else {
+            emptyList()
+        }
+        val finalConfig = parsed.copy(quickPrompts = quickPrompts)
+
+        var builtModel: WorkspaceFile? = null
+        var builtMeta = curMeta
+        if (buildModelIfDimsDiffer) {
+            val curTrainMeta = _uiState.value.selectedTrainingModel?.let { loadNativeModelTracked(it) }
+            val dimsDiffer = curTrainMeta == null ||
+                !curTrainMeta.isTrainable ||
+                curTrainMeta.inputDim != finalConfig.inputDim ||
+                curTrainMeta.hiddenDim != finalConfig.hiddenDim ||
+                curTrainMeta.outputDim != finalConfig.outputDim
+            if (dimsDiffer) {
+                val baseModelName = finalConfig.projectName
+                    .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    .ifEmpty { "configured" } + "_model.pte"
+                builtModel = exportBridge.buildTrainableEt12Model(
+                    project = project,
+                    modelName = baseModelName,
+                    inputDim = finalConfig.inputDim,
+                    hiddenDim = finalConfig.hiddenDim,
+                    outputDim = finalConfig.outputDim
+                )
+                if (builtModel != null) {
+                    builtMeta = loadNativeModelTracked(builtModel)
                 }
+            }
+        }
 
-                _uiState.update { state ->
-                    val resolvedModel = builtModel ?: state.selectedTrainingModel
-                    val effectiveInDim = builtMeta?.inputDim ?: cfgInDim
-                    state.copy(
-                        epochs = newEpochs.coerceIn(1, 500),
-                        learningRate = newLr.coerceIn(0.0001f, 1.0f),
-                        batchSize = newBatch.coerceIn(1, 256),
-                        preferredBackend = newBackend.lowercase(),
-                        remoteHost = newHost,
-                        selectedTrainingModel = resolvedModel,
-                        selectedInferenceModel = builtModel ?: state.selectedInferenceModel,
-                        inspectedBinaryMetadata = builtMeta ?: state.inspectedBinaryMetadata,
-                        manualInputs = if (hasArchDims) resizedManualInputs(state.manualInputs, effectiveInDim) else state.manualInputs,
-                        validationResult = ValidationResult(
-                            true,
-                            -1,
-                            if (builtModel != null) {
-                                "Config synced & built trainable ${builtModel.name} [$cfgInDim -> $cfgHidDim -> $cfgOutDim]"
-                            } else {
-                                "Config synced to Trainer & Export Bridge"
-                            }
-                        ),
-                        notificationMessage = if (builtModel != null) {
-                            "Applied ${file.name} & built ${builtModel.name} [$cfgInDim->$cfgHidDim->$cfgOutDim]"
-                        } else {
-                            "Applied ${file.name} (${newEpochs}ep, lr=$newLr)"
-                        }
-                    )
+        _uiState.update { state ->
+            val resolvedModel = builtModel ?: state.selectedTrainingModel
+            val resolvedInfModel = builtModel ?: state.selectedInferenceModel
+            val effectiveInDim = builtMeta?.inputDim ?: finalConfig.inputDim
+            val nextSeed = finalConfig.seedPrompt.ifEmpty {
+                quickPrompts.firstOrNull() ?: state.textPromptSeed
+            }
+            val nextMode = finalConfig.resolvedDefaultMode(builtMeta)
+
+            state.copy(
+                selectedConfigFile = configFile,
+                activeConfig = finalConfig,
+                configDirtyFromUi = false,
+                epochs = finalConfig.epochs,
+                learningRate = finalConfig.learningRate,
+                batchSize = finalConfig.batchSize,
+                preferredBackend = finalConfig.targetBackend,
+                remoteHost = finalConfig.remoteHost,
+                selectedDataset = matchedTrainDs,
+                selectedValDataset = matchedValDs,
+                selectedTrainingModel = resolvedModel,
+                selectedInferenceModel = resolvedInfModel,
+                inspectedBinaryMetadata = builtMeta ?: state.inspectedBinaryMetadata,
+                inputMode = nextMode,
+                textPromptSeed = nextSeed,
+                generationTemperature = finalConfig.temperature,
+                generationMaxChars = finalConfig.maxTokens,
+                manualInputs = resizedManualInputs(emptyList(), effectiveInDim, finalConfig, nextSeed),
+                validationResult = ValidationResult(
+                    true,
+                    -1,
+                    if (builtModel != null) {
+                        "Synced ${configFile.name} (${finalConfig.taskType.label}) & built ${builtModel.name} [${finalConfig.inputDim}->${finalConfig.hiddenDim}->${finalConfig.outputDim}]"
+                    } else {
+                        "Synced ${configFile.name} (${finalConfig.taskType.label})"
+                    }
+                ),
+                notificationMessage = if (builtModel != null) {
+                    "Applied ${configFile.name} & built ${builtModel.name}"
+                } else {
+                    "Synced ${configFile.name} (${finalConfig.taskType.label})"
                 }
+            )
+        }
+        refreshModelAndDatasetLists()
+        refreshCrossProjectIndex()
+    }
+
+    fun updateInteractiveConfig(transform: (PipelineConfig) -> PipelineConfig) {
+        _uiState.update { state ->
+            val updated = transform(state.activeConfig)
+            val taskChanged = updated.taskType != state.activeConfig.taskType
+            val nextMode = if (taskChanged) {
+                updated.resolvedDefaultMode(state.inspectedBinaryMetadata)
+            } else {
+                state.inputMode
+            }
+            state.copy(
+                activeConfig = updated,
+                configDirtyFromUi = true,
+                epochs = updated.epochs,
+                learningRate = updated.learningRate,
+                batchSize = updated.batchSize,
+                preferredBackend = updated.targetBackend,
+                generationTemperature = updated.temperature,
+                generationMaxChars = updated.maxTokens,
+                inputMode = nextMode,
+                cameraActive = nextMode == InferenceInputMode.CAMERA,
+                audioActive = nextMode == InferenceInputMode.AUDIO
+            )
+        }
+    }
+
+    fun saveActiveConfigToFile() {
+        val project = _uiState.value.activeProject ?: return
+        val cfg = _uiState.value.activeConfig
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetFile = _uiState.value.selectedConfigFile?.takeIf { isConfigFileName(it.name) }
+                ?: workspaceManager.createFile(project, WorkspaceFolder.CONFIGS, "pipeline_config.json", "")
+
+            val existingRaw = if (targetFile.file.exists()) targetFile.file.readText() else null
+            val mergedCfg = cfg.copy(
+                configFileName = targetFile.name,
+                epochs = _uiState.value.epochs,
+                learningRate = _uiState.value.learningRate,
+                batchSize = _uiState.value.batchSize,
+                temperature = _uiState.value.generationTemperature,
+                maxTokens = _uiState.value.generationMaxChars,
+                seedPrompt = _uiState.value.textPromptSeed,
+                trainDatasetName = _uiState.value.selectedDataset?.name,
+                valDatasetName = _uiState.value.selectedValDataset?.name,
+                defaultInferenceMode = _uiState.value.inputMode
+            )
+            val serialized = if (targetFile.name.endsWith(".yaml", ignoreCase = true) ||
+                targetFile.name.endsWith(".yml", ignoreCase = true)
+            ) {
+                mergedCfg.toYamlString()
+            } else {
+                mergedCfg.toJsonString(existingRaw)
+            }
+
+            val saved = workspaceManager.writeFile(targetFile, serialized)
+            if (saved) {
                 refreshModelAndDatasetLists()
                 refreshCrossProjectIndex()
-            }
-        } catch (e: Exception) {
-            _uiState.update {
-                it.copy(
-                    validationResult = ValidationResult(false, 1, "Config Parse Error: ${e.localizedMessage}")
-                )
+                _uiState.update { state ->
+                    val editingSameFile = state.selectedFile?.file?.absolutePath == targetFile.file.absolutePath
+                    state.copy(
+                        selectedConfigFile = targetFile,
+                        configDirtyFromUi = false,
+                        editorText = if (editingSameFile) serialized else state.editorText,
+                        isDirty = if (editingSameFile) false else state.isDirty,
+                        notificationMessage = "Saved config changes to ${project.name}/configs/${targetFile.name}"
+                    )
+                }
             }
         }
     }
@@ -1077,6 +1244,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val checkpoints = withContext(Dispatchers.IO) { workspaceManager.listFiles(project, WorkspaceFolder.CHECKPOINTS) }
         val allModels = models + checkpoints
         val datasets = withContext(Dispatchers.IO) { workspaceManager.listFiles(project, WorkspaceFolder.DATASETS) }
+        val configs = withContext(Dispatchers.IO) {
+            workspaceManager.listFiles(project, WorkspaceFolder.CONFIGS).filter { isConfigFileName(it.name) }
+        }
         _uiState.update { state ->
             if (state.activeProject?.name != project.name) return@update state
             val validTrainModel = allModels.find { it.file.absolutePath == state.selectedTrainingModel?.file?.absolutePath }
@@ -1087,10 +1257,15 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 ?: datasets.firstOrNull()
             val validValDs = datasets.find { it.file.absolutePath == state.selectedValDataset?.file?.absolutePath }
                 ?: datasets.lastOrNull()
+            val validCfg = configs.find { it.file.absolutePath == state.selectedConfigFile?.file?.absolutePath }
+                ?: configs.find { it.name.equals("pipeline_config.json", ignoreCase = true) }
+                ?: configs.firstOrNull()
 
             state.copy(
                 modelsList = allModels,
                 datasetsList = datasets,
+                configsList = configs,
+                selectedConfigFile = validCfg,
                 selectedTrainingModel = validTrainModel,
                 selectedInferenceModel = validInfModel,
                 selectedDataset = validTrainDs,
@@ -1102,10 +1277,20 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     // Training Controls (Strictly scoped to activeProject)
     fun setTrainingHyperparams(epochs: Int? = null, lr: Float? = null, batchSize: Int? = null) {
         _uiState.update { state ->
+            val nextEp = epochs?.coerceIn(1, 500) ?: state.epochs
+            val nextLr = lr?.coerceIn(0.00001f, 1.0f) ?: state.learningRate
+            val nextBs = batchSize?.coerceIn(1, 512) ?: state.batchSize
+            val changed = nextEp != state.epochs || nextLr != state.learningRate || nextBs != state.batchSize
             state.copy(
-                epochs = epochs ?: state.epochs,
-                learningRate = lr ?: state.learningRate,
-                batchSize = batchSize ?: state.batchSize
+                epochs = nextEp,
+                learningRate = nextLr,
+                batchSize = nextBs,
+                activeConfig = state.activeConfig.copy(
+                    epochs = nextEp,
+                    learningRate = nextLr,
+                    batchSize = nextBs
+                ),
+                configDirtyFromUi = state.configDirtyFromUi || changed
             )
         }
     }
@@ -1121,7 +1306,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { state ->
                 state.copy(
                     inspectedBinaryMetadata = meta,
-                    manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim)
+                    manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim, state.activeConfig)
                 )
             }
         }
@@ -1132,7 +1317,21 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(file)
             return
         }
-        _uiState.update { it.copy(selectedDataset = file) }
+        val cfg = _uiState.value.activeConfig
+        _uiState.update { state ->
+            val refreshedPrompts = if (cfg.taskType == ModelTaskType.TEXT_GENERATION && cfg.quickPrompts.isEmpty()) {
+                CharSequenceCodec.extractQuickPromptsFromDataset(file.file)
+            } else {
+                cfg.quickPrompts
+            }
+            state.copy(
+                selectedDataset = file,
+                activeConfig = state.activeConfig.copy(
+                    trainDatasetName = file.name,
+                    quickPrompts = refreshedPrompts
+                )
+            )
+        }
     }
 
     fun selectValDataset(file: WorkspaceFile) {
@@ -1140,7 +1339,12 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             requestOpenFileAcrossProjects(file)
             return
         }
-        _uiState.update { it.copy(selectedValDataset = file) }
+        _uiState.update {
+            it.copy(
+                selectedValDataset = file,
+                activeConfig = it.activeConfig.copy(valDatasetName = file.name)
+            )
+        }
     }
 
     private fun resolveDatasetFileForEngine(
@@ -1148,17 +1352,20 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         sourceDataset: WorkspaceFile,
         meta: ModelMetadata?
     ): File? {
-        val expectedInDim = (meta?.inputDim ?: 120).coerceIn(1, 512)
-        if (CharSequenceCodec.isGenerativeCharModel(meta) &&
+        val cfg = _uiState.value.activeConfig
+        val vocab = cfg.effectiveVocab
+        val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+        if (cfg.isGenerativeCapable(meta) &&
             CharSequenceCodec.isSentenceTextFile(sourceDataset.file, expectedInDim)
         ) {
-            val ctxLen = CharSequenceCodec.contextLengthFor(meta)
+            val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
             val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
-            val encodedFile = File(cacheDir, "encoded_${sourceDataset.file.nameWithoutExtension}_ctx$ctxLen.csv")
+            val encodedFile = File(cacheDir, "encoded_${sourceDataset.file.nameWithoutExtension}_ctx${ctxLen}_v${vocab.length}.csv")
             val count = CharSequenceCodec.encodeSentenceDatasetToCsv(
                 sourceFile = sourceDataset.file,
                 destNumericCsv = encodedFile,
-                contextLen = ctxLen
+                contextLen = ctxLen,
+                customVocab = vocab
             )
             return if (count > 0) encodedFile else null
         }
@@ -1262,7 +1469,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                         state.selectedInferenceModel
                     },
                     inspectedBinaryMetadata = refreshedMeta,
-                    manualInputs = resizedManualInputs(state.manualInputs, refreshedMeta.inputDim),
+                    manualInputs = resizedManualInputs(state.manualInputs, refreshedMeta.inputDim, state.activeConfig),
                     notificationMessage = when {
                         ok && persisted -> "Trained & saved weights to ${model.name}!"
                         ok -> "Training completed in ${project.name}!"
@@ -1271,7 +1478,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
-            if (ok && CharSequenceCodec.isGenerativeCharModel(refreshedMeta)) {
+            if (ok && _uiState.value.activeConfig.isGenerativeCapable(refreshedMeta)) {
                 previewNextCharForSeed()
             }
         }
@@ -1319,7 +1526,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 _uiState.value.inspectedBinaryMetadata
             }
 
-            val expectedInDim = (loadedMeta?.inputDim ?: 120).coerceIn(1, 512)
+            val expectedInDim = (loadedMeta?.inputDim ?: _uiState.value.activeConfig.inputDim).coerceIn(1, 512)
             val resolvedFile = resolveDatasetFileForEngine(project, valDataset, loadedMeta)
             val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
             if (lines.isEmpty()) {
@@ -1329,7 +1536,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
             val firstTokens = lines[0].split(",")
             val hasHeader = firstTokens.firstOrNull()?.trim()?.toFloatOrNull() == null
-            val dataRows = if (hasHeader) lines.drop(1) else lines
+            val allDataRows = if (hasHeader) lines.drop(1) else lines
+            val evalLimit = _uiState.value.activeConfig.maxEvalSamples
+            val dataRows = if (evalLimit > 0) allDataRows.take(evalLimit) else allDataRows
 
             var correct = 0
             var totalLoss = 0.0f
@@ -1366,10 +1575,11 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 evaluatedSamples = evaluatedCount,
                 avgLatencyMs = totalLatency / evaluatedCount
             )
+            val targetPct = (_uiState.value.activeConfig.valTargetAccuracy * 100).toInt()
             _uiState.update {
                 it.copy(
                     validationSummary = summary,
-                    notificationMessage = "Validation: ${(summary.accuracy * 100).toInt()}% accuracy on $evaluatedCount samples"
+                    notificationMessage = "Validation: ${(summary.accuracy * 100).toInt()}% on $evaluatedCount samples (Target >= $targetPct%)"
                 )
             }
         }
@@ -1408,17 +1618,23 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             val meta = loadNativeModelTracked(file)
-            val isGen = CharSequenceCodec.isGenerativeCharModel(meta)
+            val cfg = _uiState.value.activeConfig
+            val isGen = cfg.isGenerativeCapable(meta)
+            val nextMode = if (isGen && cfg.taskType == ModelTaskType.TEXT_GENERATION) {
+                InferenceInputMode.TEXT_GENERATE
+            } else if (!isGen && _uiState.value.inputMode == InferenceInputMode.TEXT_GENERATE) {
+                cfg.resolvedDefaultMode(meta)
+            } else {
+                _uiState.value.inputMode
+            }
             _uiState.update { state ->
                 state.copy(
                     inspectedBinaryMetadata = meta,
-                    inputMode = if (isGen) InferenceInputMode.TEXT_GENERATE else {
-                        if (state.inputMode == InferenceInputMode.TEXT_GENERATE) InferenceInputMode.MANUAL else state.inputMode
-                    },
-                    manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim)
+                    inputMode = nextMode,
+                    manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim, cfg)
                 )
             }
-            if (isGen) {
+            if (nextMode == InferenceInputMode.TEXT_GENERATE && isGen) {
                 previewNextCharForSeed()
             } else {
                 runManualInference()
@@ -1434,7 +1650,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 textPromptSeed = seed,
                 generatedTextOutput = "",
                 generatedCharsCount = 0,
-                isGeneratingText = false
+                isGeneratingText = false,
+                activeConfig = it.activeConfig.copy(seedPrompt = seed),
+                configDirtyFromUi = true
             )
         }
         if (!_uiState.value.isTraining) {
@@ -1445,20 +1663,35 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGenerationTemperature(temp: Float) {
-        _uiState.update { it.copy(generationTemperature = temp.coerceIn(0.0f, 1.5f)) }
+        val safeTemp = temp.coerceIn(0.0f, 2.0f)
+        _uiState.update {
+            it.copy(
+                generationTemperature = safeTemp,
+                activeConfig = it.activeConfig.copy(temperature = safeTemp),
+                configDirtyFromUi = true
+            )
+        }
     }
 
     fun setGenerationMaxChars(maxChars: Int) {
-        _uiState.update { it.copy(generationMaxChars = maxChars.coerceIn(1, 240)) }
+        val safeMax = maxChars.coerceIn(1, 512)
+        _uiState.update {
+            it.copy(
+                generationMaxChars = safeMax,
+                activeConfig = it.activeConfig.copy(maxTokens = safeMax),
+                configDirtyFromUi = true
+            )
+        }
     }
 
     private suspend fun previewNextCharForSeed() {
         val state = _uiState.value
         val model = state.selectedInferenceModel ?: return
         val meta = ensureNativeModelLoaded(model)
-        if (!CharSequenceCodec.isGenerativeCharModel(meta)) return
-        val ctxLen = CharSequenceCodec.contextLengthFor(meta)
-        val windowVec = CharSequenceCodec.encodeContextWindow(state.textPromptSeed, ctxLen)
+        val vocab = state.activeConfig.effectiveVocab
+        if (!CharSequenceCodec.isGenerativeCharModel(meta, vocab)) return
+        val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
+        val windowVec = CharSequenceCodec.encodeContextWindow(state.textPromptSeed, ctxLen, vocab)
         val output = ExecuTorchNativeEngine.executeInference(windowVec, state.preferredBackend)
         _uiState.update {
             it.copy(
@@ -1476,28 +1709,29 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val model = state.selectedInferenceModel ?: run {
-            _uiState.update { it.copy(notificationMessage = "Select a CharLM .pte model first") }
+            _uiState.update { it.copy(notificationMessage = "Select a trained .pte model first") }
             return
         }
 
         generationJob?.cancel()
         generationJob = viewModelScope.launch(Dispatchers.IO) {
             val meta = ensureNativeModelLoaded(model)
-            if (!CharSequenceCodec.isGenerativeCharModel(meta)) {
+            val vocab = _uiState.value.activeConfig.effectiveVocab
+            if (!CharSequenceCodec.isGenerativeCharModel(meta, vocab)) {
                 _uiState.update {
                     it.copy(
                         isGeneratingText = false,
-                        notificationMessage = "Selected model outputDim=${meta.outputDim} does not match 30-token CharLM vocab"
+                        notificationMessage = "Model outputDim=${meta.outputDim} does not match configured sequence vocab (${vocab.length})"
                     )
                 }
                 return@launch
             }
 
-            val ctxLen = CharSequenceCodec.contextLengthFor(meta)
+            val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
             val seed = _uiState.value.textPromptSeed
             val existingGenerated = if (singleStepOnly) _uiState.value.generatedTextOutput else ""
             val temperature = _uiState.value.generationTemperature
-            val steps = if (singleStepOnly) 1 else _uiState.value.generationMaxChars.coerceIn(1, 240)
+            val steps = if (singleStepOnly) 1 else _uiState.value.generationMaxChars.coerceIn(1, 512)
 
             _uiState.update {
                 it.copy(
@@ -1512,10 +1746,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
             for (step in 1..steps) {
                 if (!isActive) break
-                val windowVec = CharSequenceCodec.encodeContextWindow(buffer.toString(), ctxLen)
+                val windowVec = CharSequenceCodec.encodeContextWindow(buffer.toString(), ctxLen, vocab)
                 val output = ExecuTorchNativeEngine.executeInference(windowVec, _uiState.value.preferredBackend)
                 val nextId = CharSequenceCodec.sampleNextToken(output.probabilities, temperature)
-                val nextChar = CharSequenceCodec.charForId(nextId)
+                val nextChar = CharSequenceCodec.charForId(nextId, vocab)
 
                 if (!singleStepOnly && nextChar == '\n' && generatedOnly.isNotEmpty()) {
                     _uiState.update {
@@ -1594,7 +1828,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             } else {
                 _uiState.value.inspectedBinaryMetadata
             }
-            val expectedInDim = (meta?.inputDim ?: 120).coerceIn(1, 512)
+            val expectedInDim = (meta?.inputDim ?: _uiState.value.activeConfig.inputDim).coerceIn(1, 512)
             val resolvedFile = resolveDatasetFileForEngine(project, dataset, meta)
             val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
             val hasHeader = lines.firstOrNull()?.split(",")?.firstOrNull()?.trim()?.toFloatOrNull() == null
