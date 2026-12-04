@@ -199,92 +199,80 @@ fun WorkspaceScreen(
             .fillMaxSize()
             .padding(horizontal = 14.dp)
     ) {
-        // Active Project & Public Storage Bar
+        // Unified Workspace Project, Storage, Explorer & Folder Ribbon (single inline horizontal-scroll strip)
         val proj = uiState.activeProject
-        val pathLabel = proj?.dir?.absolutePath ?: "${uiState.workspaceRootPath}/project1"
+        val projLabel = proj?.name ?: "project1"
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(ObsidianElevated)
-                .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .weight(1f)
+                    .then(
+                        if (uiState.hasPublicStorageAccess) {
+                            Modifier.testTag("workspace_projects_button")
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .defaultMinSize(minHeight = 38.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ObsidianElevated)
+                    .border(
+                        1.dp,
+                        if (uiState.hasPublicStorageAccess) EmeraldValid.copy(alpha = 0.45f) else AmberXNNPACK.copy(alpha = 0.6f),
+                        RoundedCornerShape(8.dp)
+                    )
                     .clickable { onOpenInspector(InspectorSheetType.PROJECTS) }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Default.FolderOpen,
-                    contentDescription = "Project Path",
+                    contentDescription = "Project: ${proj?.dir?.absolutePath ?: projLabel}",
                     tint = if (uiState.hasPublicStorageAccess) EmeraldValid else AmberXNNPACK,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(15.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = pathLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (uiState.hasPublicStorageAccess) TextSecondary else AmberXNNPACK,
+                    text = projLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = if (uiState.hasPublicStorageAccess) TextPrimary else AmberXNNPACK,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
             if (!uiState.hasPublicStorageAccess) {
                 Row(
                     modifier = Modifier
                         .testTag("grant_storage_button")
-                        .clip(RoundedCornerShape(6.dp))
+                        .defaultMinSize(minHeight = 38.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .background(AmberXNNPACK.copy(alpha = 0.2f))
-                        .border(1.dp, AmberXNNPACK, RoundedCornerShape(6.dp))
+                        .border(1.dp, AmberXNNPACK, RoundedCornerShape(8.dp))
                         .clickable { onRequestPublicStorage() }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.LockOpen, contentDescription = "Enable Public Storage", tint = AmberXNNPACK, modifier = Modifier.size(12.dp))
+                    Icon(Icons.Default.LockOpen, contentDescription = "Enable Public Storage", tint = AmberXNNPACK, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Use /0/ExecuLab", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = AmberXNNPACK)
                 }
-            } else {
-                Text(
-                    text = "Projects",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = CyanVulkan,
-                    modifier = Modifier
-                        .testTag("workspace_projects_button")
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(CyanVulkan.copy(alpha = 0.14f))
-                        .clickable { onOpenInspector(InspectorSheetType.PROJECTS) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
             }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // Folder Selector Strip + Explorer Slider Trigger
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
             Row(
                 modifier = Modifier
                     .testTag("workspace_file_slider_button")
-                    .defaultMinSize(minHeight = 40.dp)
+                    .defaultMinSize(minHeight = 38.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(CyanVulkan.copy(alpha = 0.14f))
                     .border(1.dp, CyanVulkan.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                     .clickable { onOpenFileSlider() }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -301,17 +289,24 @@ fun WorkspaceScreen(
                 )
             }
 
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(22.dp)
+                    .background(ObsidianBorder)
+            )
+
             WorkspaceFolder.values().forEach { folder ->
                 val isSelected = uiState.activeFolder == folder
                 Row(
                     modifier = Modifier
                         .testTag("folder_chip_${folder.dirName}")
-                        .defaultMinSize(minHeight = 40.dp)
+                        .defaultMinSize(minHeight = 38.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSelected) CyanVulkan.copy(alpha = 0.16f) else ObsidianElevated)
                         .border(1.dp, if (isSelected) CyanVulkan else ObsidianBorder, RoundedCornerShape(8.dp))
                         .clickable { onSelectFolder(folder) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -330,7 +325,7 @@ fun WorkspaceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         // File list chips row + Manage Files chip
         Row(
@@ -378,7 +373,7 @@ fun WorkspaceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         val selectedFile = uiState.selectedFile
 
@@ -866,55 +861,68 @@ private fun BinaryPteInspectorCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // Container Metadata Section
-                Box(
+                // Horizontal-Scroll Container Metadata Tiles (eliminates vertical bloat)
+                val formatLabel = meta?.containerFormat ?: if (meta?.isFlatBufferPte == true) {
+                    "FlatBuffer (.pte)"
+                } else {
+                    "Trainable ET12"
+                }
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ObsidianVoid)
-                        .border(1.dp, ObsidianBorder, RoundedCornerShape(10.dp))
-                        .padding(12.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val formatLabel = meta?.containerFormat ?: if (meta?.isFlatBufferPte == true) {
-                            "ExecuTorch FlatBuffer (.pte)"
-                        } else {
-                            "ExecuTorch Trainable Graph (ET12)"
-                        }
-                        BinaryMetaRow("Container Format", formatLabel, CyanVulkan)
-                        BinaryMetaRow("Payload Size", "${file.sizeBytes} bytes", TextPrimary)
-                        if (meta != null && meta.magicHeaderHex.isNotBlank()) {
-                            BinaryMetaRow("Magic Header", meta.magicHeaderHex.take(23), TextSecondary)
-                        }
-                        if (file.isModelContainer) {
-                            BinaryMetaRow(
-                                "Tensor Topology",
-                                if (meta != null) "[1, ${meta.inputDim}] -> ${meta.hiddenDim} -> [${meta.outputDim}]" else "Inspecting...",
-                                EmeraldValid
-                            )
-                            BinaryMetaRow(
-                                "Parameters",
-                                "${meta?.totalParameters ?: 0} float32 weights",
-                                TextSecondary
-                            )
-                            BinaryMetaRow(
-                                "Entry Methods",
-                                meta?.entryMethods?.joinToString(", ") ?: "forward",
-                                TextPrimary
-                            )
-                            BinaryMetaRow(
-                                "Delegates",
-                                meta?.detectedDelegates?.joinToString(", ") ?: "Vulkan / XNNPACK",
-                                CyanVulkan
-                            )
-                            BinaryMetaRow(
-                                "On-Device SGD",
-                                if (meta?.isTrainable == true) "Supported (Forward + Backward)" else "Inference-only AOT Module",
-                                if (meta?.isTrainable == true) EmeraldValid else AmberXNNPACK
-                            )
-                        }
+                    BinaryKpiChip("FORMAT", formatLabel, CyanVulkan)
+                    BinaryKpiChip("SIZE", "${file.sizeBytes} B", TextPrimary)
+                    if (file.isModelContainer) {
+                        BinaryKpiChip(
+                            "TOPOLOGY",
+                            if (meta != null) "[1,${meta.inputDim}]→${meta.hiddenDim}→[${meta.outputDim}]" else "Inspecting...",
+                            EmeraldValid
+                        )
+                        BinaryKpiChip("PARAMS", "${meta?.totalParameters ?: 0} f32", TextPrimary)
+                        BinaryKpiChip(
+                            "SGD",
+                            if (meta?.isTrainable == true) "Trainable (GPU/CPU)" else "AOT Inference",
+                            if (meta?.isTrainable == true) EmeraldValid else AmberXNNPACK
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianVoid)
+                        .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (meta != null && meta.magicHeaderHex.isNotBlank()) {
+                        Text(
+                            text = "Magic: ${meta.magicHeaderHex.take(17)}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = TextSecondary
+                        )
+                    }
+                    if (file.isModelContainer) {
+                        Text(
+                            text = "Methods: ${meta?.entryMethods?.joinToString(", ") ?: "forward"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Delegates: ${meta?.detectedDelegates?.joinToString(", ") ?: "Vulkan / XNNPACK"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanVulkan
+                        )
                     }
                 }
 
@@ -1038,20 +1046,24 @@ private fun BinaryPteInspectorCard(
 }
 
 @Composable
-private fun BinaryMetaRow(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+private fun BinaryKpiChip(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(ObsidianVoid)
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        Text(text = label, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, letterSpacing = 0.6.sp),
+            color = TextMuted
+        )
         Text(
             text = value,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
             color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            maxLines = 1
         )
     }
 }

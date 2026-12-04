@@ -146,20 +146,28 @@ class ExecuLabAiAgent(
         }
     }
 
-    private val primaryGeminiModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildAgentConfig(ThinkingLevel.LOW),
-            systemInstruction = content { text(agentSystemInstructionText) }
-        )
+    private val geminiModelCache = mutableMapOf<String, GenerativeModel>()
+
+    private fun getOrCreateGeminiModel(modelName: String): GenerativeModel {
+        val normalized = modelName.trim().ifBlank { AiProviderStore.DEFAULT_GEMINI_MODEL }
+        return synchronized(geminiModelCache) {
+            geminiModelCache.getOrPut(normalized) {
+                val level = if (normalized == "gemini-3.5-flash-lite") {
+                    ThinkingLevel.MINIMAL
+                } else {
+                    ThinkingLevel.LOW
+                }
+                Firebase.ai.generativeModel(
+                    modelName = normalized,
+                    generationConfig = buildAgentConfig(level),
+                    systemInstruction = content { text(agentSystemInstructionText) }
+                )
+            }
+        }
     }
 
     private val fallbackGeminiModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildAgentConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = content { text(agentSystemInstructionText) }
-        )
+        getOrCreateGeminiModel("gemini-3.5-flash-lite")
     }
 
     suspend fun runAgentTurn(
@@ -185,8 +193,9 @@ class ExecuLabAiAgent(
             throw IllegalStateException("Selected custom provider no longer exists. Switch provider or re-configure it.")
         }
 
+        val activeGeminiModel = providerStore.getActiveGeminiModel()
         val providerDisplay = selectedCustomProvider?.let { "${it.name} (${it.modelName})" }
-            ?: "Gemini (Firebase AI Logic)"
+            ?: "Gemini ($activeGeminiModel)"
 
         for (step in 1..MAX_AGENT_STEPS) {
             currentCoroutineContext().ensureActive()
@@ -207,7 +216,7 @@ class ExecuLabAiAgent(
             )
 
             val rawJson = if (selectedCustomProvider == null) {
-                callFirebaseGeminiStructured(turnPrompt)
+                callFirebaseGeminiStructured(activeGeminiModel, turnPrompt)
             } else {
                 callCustomProviderRoundRobin(selectedCustomProvider, turnPrompt, onStatusUpdate)
             }
@@ -344,8 +353,116 @@ class ExecuLabAiAgent(
         )
     }
 
-    private suspend fun callFirebaseGeminiStructured(promptText: String): String {
-        return runWithFallback { model ->
+    suspend fun fetchAvailableModels(activeProviderId: String): List<ProviderModelOption> =
+        withContext(Dispatchers.IO) {
+            if (activeProviderId == AiProviderStore.FIREBASE_GEMINI_ID) {
+                return@withContext sortProviderModelsFreeFirst(AiProviderStore.supportedGeminiModels())
+            }
+
+            val provider = providerStore.listProviders().find { it.id == activeProviderId }
+                ?: throw IllegalStateException("Selected custom provider not found.")
+
+            val modelsUrl = provider.modelsEndpointUrl()
+            if (!modelsUrl.startsWith("http://", ignoreCase = true) &&
+                !modelsUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                throw IllegalArgumentException("Provider '${provider.name}' needs a valid http(s) Base URL.")
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(modelsUrl)
+                .get()
+                .header("Accept", "application/json")
+
+            val firstKey = provider.apiKeys.firstOrNull()
+            if (!firstKey.isNullOrBlank()) {
+                val headerValue = if (provider.useBearerPrefix) "Bearer $firstKey" else firstKey
+                reqBuilder.header(provider.authHeaderName.ifBlank { "Authorization" }, headerValue)
+            }
+            if (provider.wireFormat == AiWireFormat.ANTHROPIC) {
+                reqBuilder.header("anthropic-version", "2023-06-01")
+            }
+            if (provider.baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+                reqBuilder.header("HTTP-Referer", "https://execulab.android")
+                reqBuilder.header("X-Title", "ExecuLab")
+            }
+
+            val rawBody = withTimeout(20_000L) {
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        if ((resp.code == 401 || resp.code == 403) && firstKey.isNullOrBlank()) {
+                            throw IllegalStateException(
+                                "${provider.name} requires an API key to fetch models. Tap '${provider.name}' in the provider panel to add your key."
+                            )
+                        }
+                        val snippet = body.take(240).ifBlank { resp.message }
+                        throw IllegalStateException("HTTP ${resp.code} fetching models from ${provider.name}: $snippet")
+                    }
+                    body
+                }
+            }
+
+            val parsed = parseModelsCatalogJson(rawBody)
+            if (parsed.isEmpty()) {
+                throw IllegalStateException("No models returned by ${provider.modelsEndpointUrl()}.")
+            }
+            sortProviderModelsFreeFirst(parsed)
+        }
+
+    private fun parseModelsCatalogJson(rawBody: String): List<ProviderModelOption> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val array: JSONArray = when {
+            trimmed.startsWith("[") -> runCatching { JSONArray(trimmed) }.getOrNull() ?: JSONArray()
+            else -> {
+                val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList()
+                root.optJSONArray("data")
+                    ?: root.optJSONArray("models")
+                    ?: root.optJSONArray("items")
+                    ?: JSONArray()
+            }
+        }
+
+        val results = mutableListOf<ProviderModelOption>()
+        for (i in 0 until array.length()) {
+            when (val item = array.opt(i)) {
+                is String -> {
+                    val id = item.trim()
+                    if (id.isNotEmpty()) {
+                        results.add(ProviderModelOption(id = id, displayName = id))
+                    }
+                }
+                is JSONObject -> {
+                    val id = item.optString("id").ifBlank { item.optString("name") }.trim()
+                    if (id.isNotEmpty()) {
+                        val display = item.optString("display_name")
+                            .ifBlank { item.optString("name") }
+                            .ifBlank { id }
+                            .trim()
+                        val ctx = item.optInt("context_length", 0).takeIf { it > 0 }
+                            ?: item.optInt("max_model_len", 0).takeIf { it > 0 }
+                        results.add(
+                            ProviderModelOption(
+                                id = id,
+                                displayName = display,
+                                contextLength = ctx
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private suspend fun callFirebaseGeminiStructured(
+        primaryModelName: String,
+        promptText: String
+    ): String {
+        val primaryModel = getOrCreateGeminiModel(primaryModelName)
+        return runWithFallback(primaryModel, primaryModelName) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(promptText).collect { chunk ->
                 val delta = chunk.text
@@ -361,19 +478,23 @@ class ExecuLabAiAgent(
         }
     }
 
-    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
+    private suspend fun <T> runWithFallback(
+        primaryModel: GenerativeModel,
+        primaryModelName: String,
+        block: suspend (GenerativeModel) -> T
+    ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryGeminiModel) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary gemini-4-hydrogen timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            Log.w(TAG, "Primary $primaryModelName timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary gemini-4-hydrogen hit transient failure; failing over", e)
+            Log.w(TAG, "Primary $primaryModelName hit transient failure; failing over", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackGeminiModel) }
     }
@@ -403,7 +524,9 @@ class ExecuLabAiAgent(
             throw IllegalArgumentException("Custom provider '${provider.name}' needs a valid http(s) base URL.")
         }
         if (provider.apiKeys.isEmpty()) {
-            throw IllegalStateException("Custom provider '${provider.name}' has no API keys configured.")
+            throw IllegalStateException(
+                "${provider.name} has no API key configured yet. Tap the provider badge at the top right to add your API key(s)."
+            )
         }
         if (provider.modelName.isBlank()) {
             throw IllegalStateException("Custom provider '${provider.name}' requires a model name.")
@@ -411,6 +534,7 @@ class ExecuLabAiAgent(
 
         val maxAttempts = minOf(provider.apiKeys.size, 3)
         var lastError: Exception? = null
+        val isOpenRouter = provider.baseUrl.contains("openrouter.ai", ignoreCase = true)
 
         for (attempt in 1..maxAttempts) {
             currentCoroutineContext().ensureActive()
@@ -432,36 +556,63 @@ class ExecuLabAiAgent(
             """.trimIndent()
 
             val fullSystemPrompt = "$agentSystemInstructionText\n\n$schemaHint"
-            val requestBodyJson = buildCustomRequestJson(provider, fullSystemPrompt, userTurnPrompt)
-
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .post(requestBodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .header("Content-Type", "application/json")
-
-            val headerValue = if (provider.useBearerPrefix) "Bearer ${allocated.key}" else allocated.key
-            reqBuilder.header(provider.authHeaderName.ifBlank { "Authorization" }, headerValue)
-
-            if (provider.wireFormat == AiWireFormat.ANTHROPIC) {
-                reqBuilder.header("anthropic-version", "2023-06-01")
-            }
+            var includeJsonFormat = provider.wireFormat == AiWireFormat.OPENAI &&
+                !provider.modelName.equals("openrouter/free", ignoreCase = true)
 
             try {
                 val response = withTimeout(45_000L) {
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        val respBody = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            val code = resp.code
-                            val snippet = respBody.take(300).ifBlank { resp.message }
-                            val msg = "HTTP $code from ${provider.name} (key #${allocated.slotNumber}): $snippet"
-                            if (code == 401 || code == 403 || code == 429 || code in 500..504) {
-                                throw RetryableCustomKeyException(msg)
+                    var parsedResult: String? = null
+                    for (formatTry in 0..1) {
+                        val requestBodyJson = buildCustomRequestJson(
+                            provider = provider,
+                            systemPrompt = fullSystemPrompt,
+                            userPrompt = userTurnPrompt,
+                            includeResponseFormat = includeJsonFormat
+                        )
+
+                        val reqBuilder = Request.Builder()
+                            .url(url)
+                            .post(requestBodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .header("Content-Type", "application/json")
+
+                        val headerValue = if (provider.useBearerPrefix) "Bearer ${allocated.key}" else allocated.key
+                        reqBuilder.header(provider.authHeaderName.ifBlank { "Authorization" }, headerValue)
+
+                        if (provider.wireFormat == AiWireFormat.ANTHROPIC) {
+                            reqBuilder.header("anthropic-version", "2023-06-01")
+                        }
+                        if (isOpenRouter) {
+                            reqBuilder.header("HTTP-Referer", "https://execulab.android")
+                            reqBuilder.header("X-Title", "ExecuLab")
+                        }
+
+                        var retryWithoutFormat = false
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            val respBody = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) {
+                                val code = resp.code
+                                val snippet = respBody.take(300).ifBlank { resp.message }
+                                if (formatTry == 0 && includeJsonFormat && code == 400 &&
+                                    (snippet.contains("response_format", ignoreCase = true) ||
+                                        snippet.contains("json_object", ignoreCase = true))
+                                ) {
+                                    includeJsonFormat = false
+                                    retryWithoutFormat = true
+                                } else {
+                                    val msg = "HTTP $code from ${provider.name} (key #${allocated.slotNumber}): $snippet"
+                                    if (code == 401 || code == 403 || code == 429 || code in 500..504) {
+                                        throw RetryableCustomKeyException(msg)
+                                    } else {
+                                        throw IllegalStateException(msg)
+                                    }
+                                }
                             } else {
-                                throw IllegalStateException(msg)
+                                parsedResult = extractAssistantTextFromCustomResponse(provider.wireFormat, respBody)
                             }
                         }
-                        extractAssistantTextFromCustomResponse(provider.wireFormat, respBody)
+                        if (!retryWithoutFormat) break
                     }
+                    parsedResult ?: throw IllegalStateException("Empty response from ${provider.name}.")
                 }
                 return response
             } catch (e: RetryableCustomKeyException) {
@@ -478,7 +629,8 @@ class ExecuLabAiAgent(
     private fun buildCustomRequestJson(
         provider: CustomAiProviderConfig,
         systemPrompt: String,
-        userPrompt: String
+        userPrompt: String,
+        includeResponseFormat: Boolean = true
     ): String {
         val root = JSONObject()
         root.put("model", provider.modelName)
@@ -498,10 +650,12 @@ class ExecuLabAiAgent(
             }
             AiWireFormat.OPENAI -> {
                 root.put("temperature", 0.2)
-                root.put(
-                    "response_format",
-                    JSONObject().put("type", "json_object")
-                )
+                if (includeResponseFormat) {
+                    root.put(
+                        "response_format",
+                        JSONObject().put("type", "json_object")
+                    )
+                }
                 root.put(
                     "messages",
                     JSONArray().apply {

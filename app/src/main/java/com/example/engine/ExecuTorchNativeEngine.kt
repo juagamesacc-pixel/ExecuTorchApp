@@ -13,7 +13,9 @@ data class HardwareTelemetry(
     val deviceType: String,
     val apiVersion: String,
     val hasComputeQueue: Boolean,
-    val defaultBackend: String
+    val defaultBackend: String,
+    val computePipelineReady: Boolean = false,
+    val supportsTimestampQueries: Boolean = false
 )
 
 data class ModelLayerInfo(
@@ -58,6 +60,7 @@ object ExecuTorchNativeEngine {
     private const val TAG = "ExecuTorchNativeEngine"
     private var isNativeLoaded = false
     private var activeFlatBufferModule: Module? = null
+    private var activeFlatBufferDelegates: List<String> = emptyList()
     private var isUsingOfficialFlatBuffer = false
 
     init {
@@ -91,6 +94,7 @@ object ExecuTorchNativeEngine {
         } catch (_: Throwable) {
         }
         activeFlatBufferModule = null
+        activeFlatBufferDelegates = emptyList()
         isUsingOfficialFlatBuffer = false
         if (isNativeLoaded) {
             resetEngine()
@@ -117,7 +121,9 @@ object ExecuTorchNativeEngine {
                 deviceType = obj.optString("deviceType", "Mobile GPU"),
                 apiVersion = obj.optString("apiVersion", "1.1.0"),
                 hasComputeQueue = obj.optBoolean("hasComputeQueue", true),
-                defaultBackend = obj.optString("defaultBackend", "Vulkan GPU (Primary)")
+                defaultBackend = obj.optString("defaultBackend", "Vulkan GPU (Primary)"),
+                computePipelineReady = obj.optBoolean("computePipelineReady", false),
+                supportsTimestampQueries = obj.optBoolean("supportsTimestampQueries", false)
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse hardware telemetry JSON: ${e.message}", e)
@@ -165,16 +171,19 @@ object ExecuTorchNativeEngine {
                 try {
                     activeFlatBufferModule?.destroy()
                     activeFlatBufferModule = Module.load(path)
+                    activeFlatBufferDelegates = probeInfo.detectedDelegates
                     isUsingOfficialFlatBuffer = true
                     Log.i(TAG, "Dispatched standard .pte to official org.pytorch.executorch.Module")
                 } catch (e: Throwable) {
                     Log.w(TAG, "Official Module.load fallback: ${e.message}")
                     activeFlatBufferModule = null
+                    activeFlatBufferDelegates = emptyList()
                     isUsingOfficialFlatBuffer = false
                 }
             } else {
                 activeFlatBufferModule?.destroy()
                 activeFlatBufferModule = null
+                activeFlatBufferDelegates = emptyList()
                 isUsingOfficialFlatBuffer = false
             }
 
@@ -377,7 +386,7 @@ object ExecuTorchNativeEngine {
                     inputShape = "[1, $outDim]",
                     outputShape = "[1, $outDim]",
                     paramCount = 0,
-                    delegate = "XNNPACK CPU"
+                    delegate = "Vulkan GPU / XNNPACK"
                 )
             )
         } else if (probe.detectedOps.isNotEmpty()) {
@@ -447,9 +456,15 @@ object ExecuTorchNativeEngine {
                 val elapsedMs = (t1 - t0) / 1_000_000f
                 val logits = outputs.firstOrNull()?.toTensor()?.dataAsFloatArray ?: floatArrayOf(0f, 0f, 0f)
                 val probs = softmax(logits)
+                val usesVulkanDelegate = activeFlatBufferDelegates.any { it.contains("Vulkan", ignoreCase = true) }
+                val aarBackend = if (usesVulkanDelegate && probeHardware().vulkanSupported) {
+                    "ExecuTorch AAR (Vulkan + XNNPACK)"
+                } else {
+                    "ExecuTorch AAR (XNNPACK)"
+                }
                 return InferenceOutput(
                     latencyMs = elapsedMs,
-                    activeBackend = "ExecuTorch AAR (XNNPACK)",
+                    activeBackend = aarBackend,
                     layerLatencies = listOf(elapsedMs),
                     probabilities = probs
                 )

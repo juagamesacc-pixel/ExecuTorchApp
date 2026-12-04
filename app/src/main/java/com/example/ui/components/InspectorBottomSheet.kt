@@ -861,6 +861,8 @@ private fun HardwareInspector(
                 TelemetryRow("Device Architecture", hw.deviceType, TextSecondary)
                 TelemetryRow("Vulkan API Version", hw.apiVersion, TextPrimary)
                 TelemetryRow("Compute Queue Family", if (hw.hasComputeQueue) "Present (Async)" else "Fallback CPU", EmeraldValid)
+                TelemetryRow("SPIR-V Compute Pipelines", if (hw.computePipelineReady) "6 Kernels Compiled" else "Inactive (CPU Fallback)", if (hw.computePipelineReady) EmeraldValid else TextMuted)
+                TelemetryRow("GPU Timestamp Queries", if (hw.supportsTimestampQueries) "Hardware Timer" else "Wall-Clock Fallback", if (hw.supportsTimestampQueries) CyanVulkan else TextSecondary)
                 TelemetryRow("Default Execution Provider", hw.defaultBackend, CyanVulkan)
             }
         }
@@ -1032,7 +1034,7 @@ private fun LayerTelemetryInspector(uiState: ExecuLabUiState) {
             val layerNames = listOf("Layer 1 (Linear + ReLU)", "Layer 2 (Linear Projection)", "Layer 3 (Softmax)")
             out.layerLatencies.forEachIndexed { idx, lat ->
                 val name = layerNames.getOrNull(idx) ?: "Operator ${idx + 1}"
-                val isVulkan = idx < 2 && out.activeBackend.contains("Vulkan")
+                val isVulkan = out.activeBackend.contains("Vulkan")
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

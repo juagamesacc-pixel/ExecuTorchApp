@@ -11,6 +11,25 @@ enum class AiWireFormat(val displayName: String, val defaultEndpoint: String, va
     CUSTOM("Custom JSON Endpoint", "/messages", "Authorization")
 }
 
+data class ProviderModelOption(
+    val id: String,
+    val displayName: String = id,
+    val isFree: Boolean = id.contains("free", ignoreCase = true) || displayName.contains("free", ignoreCase = true),
+    val contextLength: Int? = null
+)
+
+fun sortProviderModelsFreeFirst(models: List<ProviderModelOption>): List<ProviderModelOption> {
+    return models
+        .distinctBy { it.id }
+        .sortedWith(
+            compareBy<ProviderModelOption> {
+                val hasFreeWord = it.id.contains("free", ignoreCase = true) ||
+                    it.displayName.contains("free", ignoreCase = true)
+                if (hasFreeWord) 0 else 1
+            }.thenBy { it.id.lowercase() }
+        )
+}
+
 data class CustomAiProviderConfig(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -21,12 +40,25 @@ data class CustomAiProviderConfig(
     val authHeaderName: String,
     val useBearerPrefix: Boolean = true,
     val apiKeys: List<String>,
-    val nextKeyIndex: Int = 0
+    val nextKeyIndex: Int = 0,
+    val isBuiltIn: Boolean = false
 ) {
     fun fullEndpointUrl(): String {
         val base = baseUrl.trim().trimEnd('/')
         val path = endpointPath.trim().let { if (it.isEmpty()) "" else if (it.startsWith("/")) it else "/$it" }
         return "$base$path"
+    }
+
+    fun modelsEndpointUrl(): String {
+        val base = baseUrl.trim().trimEnd('/')
+        val path = endpointPath.trim()
+        return when {
+            path.endsWith("/chat/completions") -> "$base${path.removeSuffix("/chat/completions")}/models"
+            path.endsWith("/completions") -> "$base${path.removeSuffix("/completions")}/models"
+            path.endsWith("/messages") -> "$base${path.removeSuffix("/messages")}/models"
+            base.endsWith("/v1") -> "$base/models"
+            else -> "$base/v1/models"
+        }
     }
 }
 
@@ -44,7 +76,68 @@ class AiProviderStore(context: Context) {
         private const val PREFS_NAME = "execulab_ai_providers"
         private const val KEY_PROVIDERS_JSON = "custom_providers_json"
         private const val KEY_ACTIVE_PROVIDER_ID = "active_provider_id"
+        private const val KEY_ACTIVE_GEMINI_MODEL = "active_gemini_model"
+        private const val KEY_BUILTINS_SEEDED_V1 = "builtins_seeded_v1"
         const val FIREBASE_GEMINI_ID = "firebase_gemini_default"
+        const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+        const val BUILTIN_OPENROUTER_ID = "builtin_openrouter"
+        const val BUILTIN_NVIDIA_ID = "builtin_nvidia"
+
+        fun supportedGeminiModels(): List<ProviderModelOption> = listOf(
+            ProviderModelOption(
+                id = "gemini-4-hydrogen",
+                displayName = "Gemini 4 Hydrogen (Default • Thinking LOW)",
+                isFree = false
+            ),
+            ProviderModelOption(
+                id = "gemini-3.5-flash-lite",
+                displayName = "Gemini 3.5 Flash-Lite (Fast • Thinking MINIMAL)",
+                isFree = false
+            ),
+            ProviderModelOption(
+                id = "gemini-3.8-flash",
+                displayName = "Gemini 3.8 Flash (Thinking LOW)",
+                isFree = false
+            ),
+            ProviderModelOption(
+                id = "gemini-4-argon",
+                displayName = "Gemini 4 Argon (Deep Reasoning • Blaze)",
+                isFree = false
+            )
+        )
+
+        fun openRouterDefaultConfig(): CustomAiProviderConfig = CustomAiProviderConfig(
+            id = BUILTIN_OPENROUTER_ID,
+            name = "OpenRouter",
+            wireFormat = AiWireFormat.OPENAI,
+            baseUrl = "https://openrouter.ai/api",
+            endpointPath = "/v1/chat/completions",
+            modelName = "openrouter/free",
+            authHeaderName = "Authorization",
+            useBearerPrefix = true,
+            apiKeys = emptyList(),
+            nextKeyIndex = 0,
+            isBuiltIn = true
+        )
+
+        fun nvidiaDefaultConfig(): CustomAiProviderConfig = CustomAiProviderConfig(
+            id = BUILTIN_NVIDIA_ID,
+            name = "NVIDIA NIM",
+            wireFormat = AiWireFormat.OPENAI,
+            baseUrl = "https://integrate.api.nvidia.com",
+            endpointPath = "/v1/chat/completions",
+            modelName = "meta/llama-3.3-70b-instruct",
+            authHeaderName = "Authorization",
+            useBearerPrefix = true,
+            apiKeys = emptyList(),
+            nextKeyIndex = 0,
+            isBuiltIn = true
+        )
+
+        fun builtInDefaults(): List<CustomAiProviderConfig> = listOf(
+            openRouterDefaultConfig(),
+            nvidiaDefaultConfig()
+        )
     }
 
     fun getActiveProviderId(): String = synchronized(lock) {
@@ -55,9 +148,35 @@ class AiProviderStore(context: Context) {
         prefs.edit().putString(KEY_ACTIVE_PROVIDER_ID, id).commit()
     }
 
+    fun getActiveGeminiModel(): String = synchronized(lock) {
+        prefs.getString(KEY_ACTIVE_GEMINI_MODEL, DEFAULT_GEMINI_MODEL)
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_GEMINI_MODEL
+    }
+
+    fun setActiveGeminiModel(modelName: String) = synchronized(lock) {
+        prefs.edit().putString(KEY_ACTIVE_GEMINI_MODEL, modelName.trim().ifBlank { DEFAULT_GEMINI_MODEL }).commit()
+    }
+
     fun listProviders(): List<CustomAiProviderConfig> = synchronized(lock) {
-        val raw = prefs.getString(KEY_PROVIDERS_JSON, null) ?: return emptyList()
-        try {
+        val current = parseProvidersJson(prefs.getString(KEY_PROVIDERS_JSON, null)).toMutableList()
+        val seeded = prefs.getBoolean(KEY_BUILTINS_SEEDED_V1, false)
+        val existingIds = current.map { it.id }.toSet()
+        val missingBuiltIns = builtInDefaults().filter { it.id !in existingIds }
+
+        if (!seeded || missingBuiltIns.isNotEmpty()) {
+            // Keep built-in custom providers ahead of user-added custom entries
+            val combined = (missingBuiltIns + current)
+            persistList(combined)
+            prefs.edit().putBoolean(KEY_BUILTINS_SEEDED_V1, true).commit()
+            return@synchronized combined
+        }
+        current
+    }
+
+    private fun parseProvidersJson(raw: String?): List<CustomAiProviderConfig> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { idx ->
                 val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
@@ -69,8 +188,14 @@ class AiProviderStore(context: Context) {
                 val keys = (0 until keysArr.length())
                     .mapNotNull { kIdx -> keysArr.optString(kIdx).trim().takeIf { it.isNotEmpty() } }
 
+                val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val isBuiltIn = obj.optBoolean(
+                    "isBuiltIn",
+                    id == BUILTIN_OPENROUTER_ID || id == BUILTIN_NVIDIA_ID
+                )
+
                 CustomAiProviderConfig(
-                    id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                    id = id,
                     name = obj.optString("name", "Custom Provider"),
                     wireFormat = fmt,
                     baseUrl = obj.optString("baseUrl", ""),
@@ -79,7 +204,8 @@ class AiProviderStore(context: Context) {
                     authHeaderName = obj.optString("authHeaderName", fmt.defaultAuthHeader),
                     useBearerPrefix = obj.optBoolean("useBearerPrefix", fmt != AiWireFormat.ANTHROPIC),
                     apiKeys = keys,
-                    nextKeyIndex = obj.optInt("nextKeyIndex", 0)
+                    nextKeyIndex = obj.optInt("nextKeyIndex", 0),
+                    isBuiltIn = isBuiltIn
                 )
             }
         } catch (_: Exception) {
@@ -97,7 +223,8 @@ class AiProviderStore(context: Context) {
             modelName = config.modelName.trim(),
             authHeaderName = config.authHeaderName.trim().ifBlank { config.wireFormat.defaultAuthHeader },
             apiKeys = config.apiKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-            nextKeyIndex = if (config.apiKeys.isEmpty()) 0 else (config.nextKeyIndex % maxOf(1, config.apiKeys.size))
+            nextKeyIndex = if (config.apiKeys.isEmpty()) 0 else (config.nextKeyIndex % maxOf(1, config.apiKeys.size)),
+            isBuiltIn = config.isBuiltIn || config.id == BUILTIN_OPENROUTER_ID || config.id == BUILTIN_NVIDIA_ID
         )
         if (existingIdx >= 0) {
             current[existingIdx] = sanitized
@@ -109,7 +236,14 @@ class AiProviderStore(context: Context) {
     }
 
     fun deleteProvider(providerId: String): List<CustomAiProviderConfig> = synchronized(lock) {
-        val updated = listProviders().filterNot { it.id == providerId }
+        val defaultBuiltIn = builtInDefaults().find { it.id == providerId }
+        val current = listProviders()
+        val updated = if (defaultBuiltIn != null) {
+            // Restore built-in provider to defaults instead of deleting it
+            current.map { if (it.id == providerId) defaultBuiltIn else it }
+        } else {
+            current.filterNot { it.id == providerId }
+        }
         persistList(updated)
         if (getActiveProviderId() == providerId) {
             setActiveProviderId(FIREBASE_GEMINI_ID)
@@ -153,6 +287,7 @@ class AiProviderStore(context: Context) {
                 put("authHeaderName", p.authHeaderName)
                 put("useBearerPrefix", p.useBearerPrefix)
                 put("nextKeyIndex", p.nextKeyIndex)
+                put("isBuiltIn", p.isBuiltIn)
                 put("apiKeys", JSONArray(p.apiKeys))
             })
         }

@@ -41,6 +41,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.GraphicEq
@@ -54,6 +55,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -277,14 +280,17 @@ fun InferenceScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
     ) {
-        // Model & Config Banner
+        // Model & Config Compact Dropdown Selector Dock
         Card(
             colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
             border = BorderStroke(1.dp, ObsidianBorder),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 val activeInDim = uiState.inspectedBinaryMetadata?.inputDim ?: cfg.inputDim
                 val activeOutDim = uiState.inspectedBinaryMetadata?.outputDim ?: cfg.outputDim
 
@@ -295,7 +301,7 @@ fun InferenceScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "ACTIVE EXECUTORCH MODEL",
+                            text = "EXECUTORCH INFERENCE",
                             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                             color = CyanVulkan
                         )
@@ -330,7 +336,7 @@ fun InferenceScreen(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (uiState.configDirtyFromUi) "Save Config*" else "Save Config",
+                                text = if (uiState.configDirtyFromUi) "Save*" else "Save",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = if (uiState.configDirtyFromUi) ObsidianVoid else TextPrimary
                             )
@@ -338,92 +344,94 @@ fun InferenceScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                // Single horizontal-scroll selector strip with DropdownMenu pickers
+                var showModelMenu by remember { mutableStateOf(false) }
+                var showCfgMenu by remember { mutableStateOf(false) }
+                var showTaskMenu by remember { mutableStateOf(false) }
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    uiState.modelsList.forEach { model ->
-                        val isSelected = model == uiState.selectedInferenceModel
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 36.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) CyanVulkan.copy(alpha = 0.2f) else ObsidianElevated)
-                                .border(1.dp, if (isSelected) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable { onSelectModel(model) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = model.name,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (isSelected) CyanVulkan else TextPrimary
+                    InfDropdownPill(
+                        label = "Model",
+                        value = uiState.selectedInferenceModel?.name ?: "Select",
+                        accent = CyanVulkan,
+                        enabled = uiState.modelsList.isNotEmpty(),
+                        expanded = showModelMenu,
+                        onExpandChange = { showModelMenu = it }
+                    ) {
+                        uiState.modelsList.forEach { model ->
+                            val isSel = model == uiState.selectedInferenceModel
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = model.name,
+                                        color = if (isSel) CyanVulkan else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showModelMenu = false
+                                    onSelectModel(model)
+                                }
                             )
                         }
                     }
-                }
 
-                if (uiState.configsList.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Cfg:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        uiState.configsList.forEach { cfgFile ->
-                            val isSelected = cfgFile.file.absolutePath == uiState.selectedConfigFile?.file?.absolutePath
-                            Box(
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 30.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isSelected) PurpleTorch.copy(alpha = 0.2f) else ObsidianVoid)
-                                    .border(1.dp, if (isSelected) PurpleTorch else ObsidianBorder, RoundedCornerShape(6.dp))
-                                    .clickable { onSelectConfig(cfgFile) }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = cfgFile.name,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isSelected) PurpleTorch else TextSecondary
+                    if (uiState.configsList.isNotEmpty()) {
+                        InfDropdownPill(
+                            label = "Cfg",
+                            value = uiState.selectedConfigFile?.name ?: "Config",
+                            accent = PurpleTorch,
+                            enabled = true,
+                            expanded = showCfgMenu,
+                            onExpandChange = { showCfgMenu = it }
+                        ) {
+                            uiState.configsList.forEach { cfgFile ->
+                                val isSel = cfgFile.file.absolutePath == uiState.selectedConfigFile?.file?.absolutePath
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = cfgFile.name,
+                                            color = if (isSel) PurpleTorch else TextPrimary,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showCfgMenu = false
+                                        onSelectConfig(cfgFile)
+                                    }
                                 )
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Task:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                    ModelTaskType.entries.forEach { task ->
-                        val isSel = cfg.taskType == task
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 30.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSel) AmberXNNPACK.copy(alpha = 0.2f) else ObsidianVoid)
-                                .border(1.dp, if (isSel) AmberXNNPACK else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable { onUpdateConfig { cur -> cur.copy(taskType = task) } }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = task.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isSel) AmberXNNPACK else TextSecondary
+                    InfDropdownPill(
+                        label = "Task",
+                        value = cfg.taskType.label,
+                        accent = AmberXNNPACK,
+                        enabled = true,
+                        expanded = showTaskMenu,
+                        onExpandChange = { showTaskMenu = it }
+                    ) {
+                        ModelTaskType.entries.forEach { task ->
+                            val isSel = cfg.taskType == task
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = task.label,
+                                        color = if (isSel) AmberXNNPACK else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showTaskMenu = false
+                                    onUpdateConfig { cur -> cur.copy(taskType = task) }
+                                }
                             )
                         }
                     }
@@ -431,7 +439,7 @@ fun InferenceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Config-Driven Input Mode Switcher
         val availableModes = remember(cfg, uiState.inspectedBinaryMetadata) {
@@ -447,7 +455,7 @@ fun InferenceScreen(
                 val isSelected = uiState.inputMode == mode
                 Box(
                     modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
+                        .defaultMinSize(minHeight = 42.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSelected) CyanVulkan else ObsidianElevated)
                         .border(1.dp, if (isSelected) CyanVulkan else ObsidianBorder, RoundedCornerShape(8.dp))
@@ -467,7 +475,7 @@ fun InferenceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Input Content Card based on InputMode
         Card(
@@ -476,7 +484,7 @@ fun InferenceScreen(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(modifier = Modifier.padding(12.dp)) {
                 when (uiState.inputMode) {
                     InferenceInputMode.TEXT_GENERATE -> {
                         val vocab = cfg.effectiveVocab
@@ -509,13 +517,13 @@ fun InferenceScreen(
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         OutlinedTextField(
                             value = uiState.textPromptSeed,
                             onValueChange = onUpdatePromptSeed,
                             label = { Text("Prompt Seed", style = MaterialTheme.typography.labelSmall) },
-                            placeholder = { Text("Type starter text or pick a seed from config/dataset", color = TextMuted) },
+                            placeholder = { Text("Type starter text or pick a seed", color = TextMuted) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = CyanVulkan,
@@ -531,95 +539,102 @@ fun InferenceScreen(
                                 .testTag("text_prompt_seed_input")
                         )
 
-                        if (cfg.quickPrompts.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                cfg.quickPrompts.forEach { seedPreset ->
-                                    val isSame = uiState.textPromptSeed == seedPreset
-                                    Box(
-                                        modifier = Modifier
-                                            .defaultMinSize(minHeight = 32.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isSame) CyanVulkan.copy(alpha = 0.16f) else ObsidianVoid)
-                                            .border(1.dp, if (isSame) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
-                                            .clickable { onUpdatePromptSeed(seedPreset) }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "\"${seedPreset.trim()}\"",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = CyanVulkan
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Unified Inline Controls Strip: Quick Seeds Dropdown + Temp Dropdown + Max Tokens Dropdown
+                        var showSeedsMenu by remember { mutableStateOf(false) }
+                        var showTempMenu by remember { mutableStateOf(false) }
+                        var showTokensMenu by remember { mutableStateOf(false) }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (cfg.quickPrompts.isNotEmpty()) {
+                                InfDropdownPill(
+                                    label = "Seeds",
+                                    value = "${cfg.quickPrompts.size}",
+                                    accent = EmeraldValid,
+                                    enabled = true,
+                                    expanded = showSeedsMenu,
+                                    onExpandChange = { showSeedsMenu = it }
+                                ) {
+                                    cfg.quickPrompts.forEach { seedPreset ->
+                                        val isSame = uiState.textPromptSeed == seedPreset
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "\"${seedPreset.trim()}\"",
+                                                    color = if (isSame) EmeraldValid else TextPrimary,
+                                                    fontWeight = if (isSame) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                showSeedsMenu = false
+                                                onUpdatePromptSeed(seedPreset)
+                                            }
                                         )
                                     }
                                 }
                             }
-                        }
 
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(text = "Temp", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    listOf(0.0f to "0.0", 0.25f to "0.25", 0.65f to "0.65", 1.0f to "1.0").forEach { (tempVal, lbl) ->
-                                        val isSel = abs(uiState.generationTemperature - tempVal) < 0.02f
-                                        Box(
-                                            modifier = Modifier
-                                                .defaultMinSize(minHeight = 30.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(if (isSel) CyanVulkan else ObsidianElevated)
-                                                .clickable { onSetTemperature(tempVal) }
-                                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                            InfDropdownPill(
+                                label = "Temp",
+                                value = String.format(Locale.US, "%.2f", uiState.generationTemperature).trimEnd('0').trimEnd('.').let { if (it.isEmpty()) "0" else it },
+                                accent = CyanVulkan,
+                                enabled = true,
+                                expanded = showTempMenu,
+                                onExpandChange = { showTempMenu = it }
+                            ) {
+                                listOf(0.0f to "0.0 (Greedy)", 0.25f to "0.25", 0.65f to "0.65", 1.0f to "1.0").forEach { (tempVal, lbl) ->
+                                    val isSel = abs(uiState.generationTemperature - tempVal) < 0.02f
+                                    DropdownMenuItem(
+                                        text = {
                                             Text(
                                                 text = lbl,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (isSel) ObsidianVoid else TextPrimary
+                                                color = if (isSel) CyanVulkan else TextPrimary,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
                                             )
+                                        },
+                                        onClick = {
+                                            showTempMenu = false
+                                            onSetTemperature(tempVal)
                                         }
-                                    }
+                                    )
                                 }
                             }
 
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(text = "Max Tokens", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    listOf(48, 72, 128, 256).forEach { lenOpt ->
-                                        val isSel = uiState.generationMaxChars == lenOpt
-                                        Box(
-                                            modifier = Modifier
-                                                .defaultMinSize(minHeight = 30.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(if (isSel) CyanVulkan else ObsidianElevated)
-                                                .clickable { onSetMaxChars(lenOpt) }
-                                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                            InfDropdownPill(
+                                label = "Tokens",
+                                value = "${uiState.generationMaxChars}",
+                                accent = PurpleTorch,
+                                enabled = true,
+                                expanded = showTokensMenu,
+                                onExpandChange = { showTokensMenu = it }
+                            ) {
+                                listOf(48, 72, 128, 256).forEach { lenOpt ->
+                                    val isSel = uiState.generationMaxChars == lenOpt
+                                    DropdownMenuItem(
+                                        text = {
                                             Text(
-                                                text = "$lenOpt",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (isSel) ObsidianVoid else TextPrimary
+                                                text = "$lenOpt tokens",
+                                                color = if (isSel) PurpleTorch else TextPrimary,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
                                             )
+                                        },
+                                        onClick = {
+                                            showTokensMenu = false
+                                            onSetMaxChars(lenOpt)
                                         }
-                                    }
+                                    )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -634,7 +649,7 @@ fun InferenceScreen(
                                     modifier = Modifier
                                         .testTag("start_generation_button")
                                         .weight(1.4f)
-                                        .height(48.dp)
+                                        .height(44.dp)
                                 ) {
                                     Icon(Icons.Default.AutoAwesome, contentDescription = "Generate", modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -648,7 +663,7 @@ fun InferenceScreen(
                                     modifier = Modifier
                                         .testTag("stop_generation_button")
                                         .weight(1.4f)
-                                        .height(48.dp)
+                                        .height(44.dp)
                                 ) {
                                     Icon(Icons.Default.Stop, contentDescription = "Stop Generation", modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -665,18 +680,18 @@ fun InferenceScreen(
                                 modifier = Modifier
                                     .testTag("step_generation_button")
                                     .weight(1f)
-                                    .height(48.dp)
+                                    .height(44.dp)
                             ) {
                                 Text("+1 Token", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 96.dp)
+                                .defaultMinSize(minHeight = 76.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(ObsidianVoid)
                                 .border(
@@ -684,7 +699,7 @@ fun InferenceScreen(
                                     if (uiState.isGeneratingText) CyanVulkan else ObsidianBorder,
                                     RoundedCornerShape(8.dp)
                                 )
-                                .padding(12.dp)
+                                .padding(10.dp)
                         ) {
                             if (uiState.generatedTextOutput.isEmpty()) {
                                 Column {
@@ -695,9 +710,9 @@ fun InferenceScreen(
                                         },
                                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
                                     )
-                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Tap 'Generate' to autoregressively sample tokens from the loaded sequence model.",
+                                        text = "Tap 'Generate' to sample tokens from the loaded sequence model.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextMuted
                                     )
@@ -726,6 +741,13 @@ fun InferenceScreen(
                     InferenceInputMode.MANUAL -> {
                         val safeMin = cfg.featureMin
                         val safeMax = if (cfg.featureMax > cfg.featureMin) cfg.featureMax else cfg.featureMin + 1.0f
+                        var showRangeMenu by remember { mutableStateOf(false) }
+                        val currentRangeLabel = when {
+                            abs(safeMin) < 0.01f && abs(safeMax - 1f) < 0.01f -> "0..1"
+                            abs(safeMin + 1f) < 0.01f && abs(safeMax - 1f) < 0.01f -> "-1..1"
+                            abs(safeMin) < 0.01f && abs(safeMax - 10f) < 0.01f -> "0..10"
+                            else -> "${safeMin.toInt()}..${safeMax.toInt()}"
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -733,57 +755,56 @@ fun InferenceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "MANUAL INPUT TENSOR [1, ${uiState.manualInputs.size}]",
-                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                                text = "TENSOR [1, ${uiState.manualInputs.size}]",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.8.sp),
                                 color = TextPrimary
                             )
-                            Button(
-                                onClick = onRunManualInference,
-                                colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .testTag("run_manual_inference_button")
-                                    .height(34.dp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = "Run Inference", modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Run", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Range:", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                            listOf(
-                                Triple(0f, 1f, "0..1"),
-                                Triple(-1f, 1f, "-1..1"),
-                                Triple(0f, 10f, "0..10")
-                            ).forEach { (rMin, rMax, rLabel) ->
-                                val isSel = abs(safeMin - rMin) < 0.01f && abs(safeMax - rMax) < 0.01f
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 28.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(if (isSel) CyanVulkan else ObsidianElevated)
-                                        .clickable {
-                                            onUpdateConfig { cur -> cur.copy(featureMin = rMin, featureMax = rMax) }
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    contentAlignment = Alignment.Center
+                                InfDropdownPill(
+                                    label = "Range",
+                                    value = currentRangeLabel,
+                                    accent = AmberXNNPACK,
+                                    enabled = true,
+                                    expanded = showRangeMenu,
+                                    onExpandChange = { showRangeMenu = it }
                                 ) {
-                                    Text(
-                                        text = rLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isSel) ObsidianVoid else TextPrimary
-                                    )
+                                    listOf(
+                                        Triple(0f, 1f, "0..1"),
+                                        Triple(-1f, 1f, "-1..1"),
+                                        Triple(0f, 10f, "0..10")
+                                    ).forEach { (rMin, rMax, rLabel) ->
+                                        val isSel = abs(safeMin - rMin) < 0.01f && abs(safeMax - rMax) < 0.01f
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = rLabel,
+                                                    color = if (isSel) AmberXNNPACK else TextPrimary,
+                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                showRangeMenu = false
+                                                onUpdateConfig { cur -> cur.copy(featureMin = rMin, featureMax = rMax) }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                Button(
+                                    onClick = onRunManualInference,
+                                    colors = ButtonDefaults.buttonColors(containerColor = CyanVulkan, contentColor = ObsidianVoid),
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .testTag("run_manual_inference_button")
+                                        .height(36.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "Run Inference", modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Run", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                                 }
                             }
                         }
@@ -792,37 +813,57 @@ fun InferenceScreen(
 
                         if (uiState.manualInputs.size > 16) {
                             Text(
-                                text = "Showing first 16 of ${uiState.manualInputs.size} tensor features.",
+                                text = "Swipe horizontally • showing first 16 of ${uiState.manualInputs.size} features",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextMuted
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                         }
 
-                        uiState.manualInputs.take(16).forEachIndexed { idx, value ->
-                            val featLabel = cfg.featureNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Feature $idx"
-                            Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            uiState.manualInputs.take(16).forEachIndexed { idx, value ->
+                                val featLabel = cfg.featureNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "F$idx"
+                                Column(
+                                    modifier = Modifier
+                                        .width(164.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(ObsidianVoid)
+                                        .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Text(text = featLabel, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f", value),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = CyanVulkan
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = featLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = String.format(Locale.US, "%.2f", value),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = CyanVulkan
+                                        )
+                                    }
+                                    Slider(
+                                        value = value.coerceIn(safeMin, safeMax),
+                                        onValueChange = { onUpdateManualInput(idx, it) },
+                                        valueRange = safeMin..safeMax,
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = CyanVulkan,
+                                            activeTrackColor = CyanVulkan,
+                                            inactiveTrackColor = ObsidianSubtle
+                                        )
                                     )
                                 }
-                                Slider(
-                                    value = value.coerceIn(safeMin, safeMax),
-                                    onValueChange = { onUpdateManualInput(idx, it) },
-                                    valueRange = safeMin..safeMax,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = CyanVulkan,
-                                        activeTrackColor = CyanVulkan,
-                                        inactiveTrackColor = ObsidianSubtle
-                                    )
-                                )
                             }
                         }
                     }
@@ -1237,7 +1278,7 @@ fun InferenceScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Generalized Config-Driven Inference Output Prediction Card
         uiState.inferenceOutput?.let { out ->
@@ -1247,7 +1288,7 @@ fun InferenceScreen(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(12.dp)) {
                     val isGenOutput = cfg.isGenerativeCapable(uiState.inspectedBinaryMetadata) &&
                         out.probabilities.size == cfg.effectiveVocab.length
                     val predictedClassIdx = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
@@ -1301,40 +1342,67 @@ fun InferenceScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
+                    var showTopKMenu by remember { mutableStateOf(false) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isGenOutput) "Top-${cfg.topK} Token Distribution" else "Output Distribution (Top ${cfg.topK})",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = if (isGenOutput) "Top-${cfg.topK} Tokens" else "Distribution (Top ${cfg.topK})",
+                            style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(3 to "3", 6 to "6", 10 to "10", 32 to "All").forEach { (kVal, kLbl) ->
-                                val isSel = cfg.topK == kVal
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 24.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(if (isSel) CyanVulkan else ObsidianVoid)
-                                        .border(1.dp, if (isSel) CyanVulkan else ObsidianBorder, RoundedCornerShape(4.dp))
-                                        .clickable { onUpdateConfig { cur -> cur.copy(topK = kVal) } }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = kLbl,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = if (isSel) ObsidianVoid else TextMuted
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            InfDropdownPill(
+                                label = "Top",
+                                value = if (cfg.topK >= 32) "All" else "${cfg.topK}",
+                                accent = CyanVulkan,
+                                enabled = true,
+                                expanded = showTopKMenu,
+                                onExpandChange = { showTopKMenu = it }
+                            ) {
+                                listOf(3 to "3", 6 to "6", 10 to "10", 32 to "All").forEach { (kVal, kLbl) ->
+                                    val isSel = cfg.topK == kVal
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Top $kLbl",
+                                                color = if (isSel) CyanVulkan else TextPrimary,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            showTopKMenu = false
+                                            onUpdateConfig { cur -> cur.copy(topK = kVal) }
+                                        }
                                     )
                                 }
                             }
+
+                            Row(
+                                modifier = Modifier
+                                    .testTag("inspect_layers_button")
+                                    .defaultMinSize(minHeight = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                                    .clickable { onOpenInspector(InspectorSheetType.LAYER_TELEMETRY) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(imageVector = Icons.Default.Tune, contentDescription = "Inspect Layers", tint = CyanVulkan, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Layers", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
+                            }
                         }
                     }
+
                     Spacer(modifier = Modifier.height(6.dp))
 
                     val itemsToShow: List<Pair<Int, Float>> = CharSequenceCodec.topTokenCandidates(
@@ -1342,64 +1410,121 @@ fun InferenceScreen(
                         topK = cfg.topK.coerceIn(1, out.probabilities.size.coerceAtLeast(1))
                     )
 
-                    itemsToShow.forEach { (idx, prob) ->
-                        val name = resolvePredictionLabel(idx, cfg, isGenOutput)
-                        val animatedProb by animateFloatAsState(targetValue = prob, label = "prob_bar")
-                        val isWinner = idx == predictedClassIdx
-                        val meetsConf = prob >= cfg.confidenceThreshold
-                        Column(modifier = Modifier.padding(vertical = 3.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                    // Horizontal-scroll probability distribution cards (constant height regardless of Top-K)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsToShow.forEach { (idx, prob) ->
+                            val name = resolvePredictionLabel(idx, cfg, isGenOutput)
+                            val animatedProb by animateFloatAsState(targetValue = prob, label = "prob_bar")
+                            val isWinner = idx == predictedClassIdx
+                            val meetsConf = prob >= cfg.confidenceThreshold
+                            val barColor = when {
+                                isWinner && meetsConf -> EmeraldValid
+                                isWinner -> AmberXNNPACK
+                                else -> CyanVulkan
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .width(104.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianVoid)
+                                    .border(
+                                        1.dp,
+                                        if (isWinner) barColor.copy(alpha = 0.6f) else ObsidianBorder,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(text = name, style = MaterialTheme.typography.labelSmall, color = TextPrimary)
-                                Text(
-                                    text = "${String.format(Locale.US, "%.1f", prob * 100)}%",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = when {
-                                        isWinner && meetsConf -> EmeraldValid
-                                        isWinner -> AmberXNNPACK
-                                        else -> TextSecondary
-                                    }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = name,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = TextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "${String.format(Locale.US, "%.0f", prob * 100)}%",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = barColor
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { animatedProb },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = barColor,
+                                    trackColor = ObsidianSurface
                                 )
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
-                            LinearProgressIndicator(
-                                progress = { animatedProb },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = when {
-                                    isWinner && meetsConf -> EmeraldValid
-                                    isWinner -> AmberXNNPACK
-                                    else -> CyanVulkan
-                                },
-                                trackColor = ObsidianVoid
-                            )
                         }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Button(
-                        onClick = { onOpenInspector(InspectorSheetType.LAYER_TELEMETRY) },
-                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianElevated, contentColor = TextPrimary),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .testTag("inspect_layers_button")
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Tune, contentDescription = "Layers", modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Inspect Per-Layer Latency & Operators", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
         }
 
         Spacer(modifier = Modifier.height(78.dp))
+    }
+}
+
+@Composable
+private fun InfDropdownPill(
+    label: String,
+    value: String,
+    accent: androidx.compose.ui.graphics.Color,
+    enabled: Boolean,
+    expanded: Boolean,
+    onExpandChange: (Boolean) -> Unit,
+    menuContent: @Composable () -> Unit
+) {
+    Box {
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled) { onExpandChange(true) }
+                .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "$label:",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = accent,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = "Select $label",
+                tint = accent,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandChange(false) },
+            containerColor = ObsidianElevated
+        ) {
+            menuContent()
+        }
     }
 }
 

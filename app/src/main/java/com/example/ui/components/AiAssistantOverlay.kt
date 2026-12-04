@@ -38,12 +38,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -51,13 +53,17 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +83,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -87,6 +94,8 @@ import androidx.compose.ui.unit.sp
 import com.example.ai.AiProviderStore
 import com.example.ai.AiWireFormat
 import com.example.ai.CustomAiProviderConfig
+import com.example.ai.ProviderModelOption
+import com.example.ai.sortProviderModelsFreeFirst
 import com.example.ai.db.ChatMessageEntity
 import com.example.ui.ExecuLabUiState
 import com.example.ui.theme.AmberXNNPACK
@@ -120,6 +129,8 @@ fun AiAssistantOverlay(
     onSelectProvider: (String) -> Unit,
     onSaveCustomProvider: (CustomAiProviderConfig) -> Unit,
     onDeleteCustomProvider: (String) -> Unit,
+    onFetchModels: () -> Unit,
+    onSelectModel: (String) -> Unit,
     onNotify: (String) -> Unit
 ) {
     AnimatedVisibility(
@@ -157,6 +168,8 @@ fun AiAssistantOverlay(
             var promptDraft by remember { mutableStateOf("") }
             var showProviderSetup by remember { mutableStateOf(false) }
             var editingProvider by remember { mutableStateOf<CustomAiProviderConfig?>(null) }
+            var showModelPicker by remember { mutableStateOf(false) }
+            var modelSearchQuery by remember { mutableStateOf("") }
 
             val listState = rememberLazyListState()
             val context = LocalContext.current
@@ -540,6 +553,354 @@ fun AiAssistantOverlay(
                         }
                     }
 
+                    val activeModelName = activeCustomProvider?.modelName ?: uiState.activeGeminiModel
+                    val rawCatalog = uiState.fetchedModelsByProvider[uiState.activeProviderId].orEmpty()
+                    val sortedCatalog = remember(rawCatalog, activeModelName) {
+                        val base = if (rawCatalog.any { it.id == activeModelName }) {
+                            rawCatalog
+                        } else if (activeModelName.isNotBlank()) {
+                            rawCatalog + ProviderModelOption(id = activeModelName, displayName = activeModelName)
+                        } else {
+                            rawCatalog
+                        }
+                        sortProviderModelsFreeFirst(base)
+                    }
+                    val filteredModels = remember(sortedCatalog, modelSearchQuery) {
+                        val q = modelSearchQuery.trim()
+                        val matching = if (q.isEmpty()) {
+                            sortedCatalog
+                        } else {
+                            sortedCatalog.filter {
+                                it.id.contains(q, ignoreCase = true) ||
+                                    it.displayName.contains(q, ignoreCase = true)
+                            }
+                        }
+                        sortProviderModelsFreeFirst(matching)
+                    }
+
+                    // Expandable Model Picker Panel (Free models always listed first)
+                    AnimatedVisibility(visible = showModelPicker) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ObsidianSurface)
+                                .border(0.5.dp, ObsidianBorder)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${activeCustomProvider?.name ?: "Gemini"} Models (${filteredModels.size}) • Free First",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanVulkan,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (uiState.isFetchingModels) "Fetching..." else "Refresh",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldValid,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(EmeraldValid.copy(alpha = 0.14f))
+                                            .clickable(enabled = !uiState.isFetchingModels) { onFetchModels() }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Close Model Picker",
+                                        tint = TextSecondary,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clickable { showModelPicker = false }
+                                    )
+                                }
+                            }
+
+                            // Compact Search Bar
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianVoid)
+                                    .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (modelSearchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Filter models (type 'free', 'llama', 'qwen'...)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextMuted
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = modelSearchQuery,
+                                        onValueChange = { modelSearchQuery = it },
+                                        singleLine = true,
+                                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                                            color = TextPrimary,
+                                            fontFamily = FontFamily.Monospace
+                                        ),
+                                        cursorBrush = SolidColor(CyanVulkan),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("model_search_input")
+                                    )
+                                }
+                                if (modelSearchQuery.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Clear Search",
+                                        tint = TextMuted,
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .clickable { modelSearchQuery = "" }
+                                    )
+                                }
+                            }
+
+                            uiState.modelFetchError?.let { fetchErr ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(CrimsonAlert.copy(alpha = 0.14f))
+                                        .border(1.dp, CrimsonAlert.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = CrimsonAlert,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = fetchErr,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CrimsonAlert
+                                    )
+                                }
+                            }
+
+                            if (rawCatalog.isEmpty() && !uiState.isFetchingModels) {
+                                Text(
+                                    text = "Tap Fetch to load live models from ${activeCustomProvider?.modelsEndpointUrl() ?: "provider"}.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
+
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 210.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(
+                                    items = filteredModels,
+                                    key = { it.id }
+                                ) { option ->
+                                    val isSelected = option.id == activeModelName
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (isSelected) CyanVulkan.copy(alpha = 0.14f) else ObsidianElevated)
+                                            .border(
+                                                1.dp,
+                                                if (isSelected) CyanVulkan else ObsidianBorder,
+                                                RoundedCornerShape(7.dp)
+                                            )
+                                            .clickable {
+                                                onSelectModel(option.id)
+                                                showModelPicker = false
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (option.isFree) {
+                                                    Text(
+                                                        text = "FREE",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ObsidianVoid,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 9.sp,
+                                                        modifier = Modifier
+                                                            .padding(end = 6.dp)
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(EmeraldValid)
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = option.id,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (isSelected) CyanVulkan else TextPrimary,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (option.displayName != option.id || option.contextLength != null) {
+                                                val ctxSuffix = option.contextLength?.let { " • ${it / 1000}K ctx" } ?: ""
+                                                Text(
+                                                    text = "${option.displayName}$ctxSuffix",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TextSecondary,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = "Selected Model",
+                                                tint = CyanVulkan,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact Model Selector + Live Fetch Bar above Prompt Input
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ObsidianVoid.copy(alpha = 0.9f))
+                            .border(0.5.dp, ObsidianBorder)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val isActiveFree = activeModelName.contains("free", ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianElevated)
+                                .border(
+                                    1.dp,
+                                    if (showModelPicker) CyanVulkan else ObsidianBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    val opening = !showModelPicker
+                                    showModelPicker = opening
+                                    if (opening && rawCatalog.isEmpty() && !uiState.isFetchingModels) {
+                                        onFetchModels()
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("chat_model_selector_pill"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Model:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted,
+                                    fontSize = 10.sp
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                if (isActiveFree) {
+                                    Text(
+                                        text = "FREE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ObsidianVoid,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 8.sp,
+                                        modifier = Modifier
+                                            .padding(end = 4.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(EmeraldValid)
+                                            .padding(horizontal = 4.dp, vertical = 0.5.dp)
+                                    )
+                                }
+                                Text(
+                                    text = activeModelName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanVulkan,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showModelPicker) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                                contentDescription = "Toggle Model List",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(EmeraldValid.copy(alpha = 0.14f))
+                                .border(1.dp, EmeraldValid.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                .clickable(enabled = !uiState.isFetchingModels) {
+                                    showModelPicker = true
+                                    onFetchModels()
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                                .testTag("fetch_models_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (uiState.isFetchingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 2.dp,
+                                    color = EmeraldValid
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.CloudDownload,
+                                    contentDescription = "Fetch Models",
+                                    tint = EmeraldValid,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (uiState.isFetchingModels) "Fetching" else "Fetch Models",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldValid,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
                     // Bottom Prompt Input Bar
                     Row(
                         modifier = Modifier
@@ -675,6 +1036,7 @@ private fun ChatMessageBubble(
         Column(
             modifier = Modifier
                 .widthIn(max = 560.dp)
+                .then(if (!isUser) Modifier.fillMaxWidth() else Modifier)
                 .clip(
                     RoundedCornerShape(
                         topStart = 12.dp,
@@ -706,11 +1068,28 @@ private fun ChatMessageBubble(
                 )
             }
 
-            Text(
-                text = msg.content,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextPrimary
-            )
+            if (isUser) {
+                val userAnnotated = remember(msg.content) {
+                    parseInlineMarkdown(
+                        rawText = msg.content,
+                        codeBgColor = ObsidianVoid,
+                        codeTextColor = CyanVulkan,
+                        linkColor = CyanVulkan,
+                        boldColor = TextPrimary
+                    )
+                }
+                Text(
+                    text = userAnnotated,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary
+                )
+            } else {
+                MarkdownMessageContent(
+                    markdown = msg.content,
+                    onCopyCode = onCopyCode,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             // Referenced files chips (only files agent actually touched/read)
             if (referenced.isNotEmpty()) {
@@ -944,17 +1323,24 @@ private fun ProviderConfigPanel(
             }
         }
 
-        // Configured Custom Providers
+        // Configured Custom & Built-in Providers
         providers.forEach { p ->
             val isActive = p.id == activeProviderId
-            val currentSlot = if (p.apiKeys.isEmpty()) 0 else (p.nextKeyIndex % p.apiKeys.size) + 1
+            val hasKeys = p.apiKeys.isNotEmpty()
+            val currentSlot = if (!hasKeys) 0 else (p.nextKeyIndex % p.apiKeys.size) + 1
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (isActive) CyanVulkan.copy(alpha = 0.13f) else ObsidianElevated)
                     .border(1.dp, if (isActive) CyanVulkan else ObsidianBorder, RoundedCornerShape(10.dp))
-                    .clickable { onSelectProvider(p.id) }
+                    .clickable {
+                        if (hasKeys) {
+                            onSelectProvider(p.id)
+                        } else {
+                            onEditProvider(p)
+                        }
+                    }
                     .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -962,6 +1348,20 @@ private fun ProviderConfigPanel(
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(p.name, style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                        if (p.isBuiltIn) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "BUILT-IN",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanVulkan,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CyanVulkan.copy(alpha = 0.14f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = p.wireFormat.name,
@@ -979,18 +1379,40 @@ private fun ProviderConfigPanel(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${p.apiKeys.size} API key(s) • Next RR slot: #$currentSlot",
+                        text = if (hasKeys) {
+                            "${p.apiKeys.size} API key(s) • Next RR slot: #$currentSlot"
+                        } else {
+                            "API key required • Tap to add key(s)"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldValid,
+                        color = if (hasKeys) EmeraldValid else AmberXNNPACK,
                         fontSize = 10.sp
                     )
                 }
-                Row {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isActive) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Active Provider",
+                            tint = CyanVulkan,
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .size(16.dp)
+                        )
+                    }
                     IconButton(onClick = { onEditProvider(p) }, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit Provider", tint = CyanVulkan, modifier = Modifier.size(16.dp))
                     }
-                    IconButton(onClick = { onDeleteProvider(p.id) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete Provider", tint = CrimsonAlert, modifier = Modifier.size(16.dp))
+                    if (p.isBuiltIn) {
+                        if (hasKeys) {
+                            IconButton(onClick = { onDeleteProvider(p.id) }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Reset Built-in Provider", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    } else {
+                        IconButton(onClick = { onDeleteProvider(p.id) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete Provider", tint = CrimsonAlert, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
@@ -1041,10 +1463,67 @@ private fun CustomProviderEditorForm(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            "Configure Custom Endpoint & Round-Robin Keys",
+            text = if (initial.isBuiltIn) "Configure ${initial.name} & Round-Robin Keys" else "Configure Custom Endpoint & Round-Robin Keys",
             style = MaterialTheme.typography.labelLarge,
             color = CyanVulkan
         )
+
+        // Quick Provider Templates (for custom providers) + Endpoint Spec Presets
+        if (!initial.isBuiltIn) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val templates = listOf(
+                    "OpenRouter" to AiProviderStore.openRouterDefaultConfig(),
+                    "NVIDIA NIM" to AiProviderStore.nvidiaDefaultConfig(),
+                    "OpenAI" to CustomAiProviderConfig(
+                        name = "OpenAI",
+                        wireFormat = AiWireFormat.OPENAI,
+                        baseUrl = "https://api.openai.com",
+                        endpointPath = "/v1/chat/completions",
+                        modelName = "gpt-4o-mini",
+                        authHeaderName = "Authorization",
+                        useBearerPrefix = true,
+                        apiKeys = emptyList()
+                    ),
+                    "Anthropic" to CustomAiProviderConfig(
+                        name = "Anthropic",
+                        wireFormat = AiWireFormat.ANTHROPIC,
+                        baseUrl = "https://api.anthropic.com",
+                        endpointPath = "/v1/messages",
+                        modelName = "claude-3-7-sonnet-latest",
+                        authHeaderName = "x-api-key",
+                        useBearerPrefix = false,
+                        apiKeys = emptyList()
+                    )
+                )
+                templates.forEach { (label, tpl) ->
+                    val selected = baseUrl.equals(tpl.baseUrl, ignoreCase = true)
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) ObsidianVoid else PurpleTorch,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (selected) PurpleTorch else ObsidianVoid)
+                            .border(1.dp, if (selected) PurpleTorch else PurpleTorch.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                            .clickable {
+                                name = tpl.name
+                                wireFormat = tpl.wireFormat
+                                baseUrl = tpl.baseUrl
+                                endpointPath = tpl.endpointPath
+                                modelName = tpl.modelName
+                                authHeader = tpl.authHeaderName
+                                useBearer = tpl.useBearerPrefix
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
 
         // Endpoint Spec Presets
         Row(
@@ -1092,7 +1571,7 @@ private fun CustomProviderEditorForm(
         OutlinedTextField(
             value = baseUrl,
             onValueChange = { baseUrl = it },
-            label = { Text("Base URL (e.g. https://api.openai.com)") },
+            label = { Text("Base URL (e.g. https://openrouter.ai/api)") },
             singleLine = true,
             colors = fieldColors,
             modifier = Modifier.fillMaxWidth()
@@ -1137,10 +1616,16 @@ private fun CustomProviderEditorForm(
                 )
             }
         }
+        val keyHint = when {
+            baseUrl.contains("openrouter.ai", ignoreCase = true) -> "sk-or-v1-... (one per line or comma-separated)"
+            baseUrl.contains("nvidia.com", ignoreCase = true) -> "nvapi-... (one per line or comma-separated)"
+            else -> "One key per line or comma-separated"
+        }
         OutlinedTextField(
             value = keysText,
             onValueChange = { keysText = it },
-            label = { Text("API Keys (one per line or comma-separated for Round-Robin)") },
+            label = { Text("API Keys (Round-Robin)") },
+            placeholder = { Text(keyHint, color = TextMuted, style = MaterialTheme.typography.bodySmall) },
             minLines = 2,
             maxLines = 5,
             colors = fieldColors,

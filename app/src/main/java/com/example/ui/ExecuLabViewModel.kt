@@ -23,6 +23,8 @@ import android.util.Log
 import com.example.ai.AiProviderStore
 import com.example.ai.CustomAiProviderConfig
 import com.example.ai.ExecuLabAiAgent
+import com.example.ai.ProviderModelOption
+import com.example.ai.sortProviderModelsFreeFirst
 import com.example.ai.db.ChatMessageEntity
 import com.example.ai.db.ChatSessionEntity
 import com.example.ai.db.ProjectChatRepository
@@ -39,8 +41,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.ln
 
 enum class AppTab(val title: String) {
@@ -165,7 +178,11 @@ data class ExecuLabUiState(
     val agentStatusText: String? = null,
     val chatError: String? = null,
     val activeProviderId: String = AiProviderStore.FIREBASE_GEMINI_ID,
+    val activeGeminiModel: String = AiProviderStore.DEFAULT_GEMINI_MODEL,
     val customProviders: List<CustomAiProviderConfig> = emptyList(),
+    val fetchedModelsByProvider: Map<String, List<ProviderModelOption>> = emptyMap(),
+    val isFetchingModels: Boolean = false,
+    val modelFetchError: String? = null,
     val notificationMessage: String? = null
 )
 
@@ -208,6 +225,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             val initialProject = projects.find { it.name == savedProjectName } ?: projects.firstOrNull()
             val providers = aiProviderStore.listProviders()
             val activeProv = aiProviderStore.getActiveProviderId()
+            val activeGemini = aiProviderStore.getActiveGeminiModel()
+            val initialCatalog = mapOf(
+                AiProviderStore.FIREBASE_GEMINI_ID to sortProviderModelsFreeFirst(AiProviderStore.supportedGeminiModels())
+            )
 
             _uiState.update {
                 it.copy(
@@ -217,7 +238,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     workspaceRootPath = workspaceManager.getWorkspaceRoot().absolutePath,
                     projectsList = projects,
                     customProviders = providers,
-                    activeProviderId = activeProv
+                    activeProviderId = activeProv,
+                    activeGeminiModel = activeGemini,
+                    fetchedModelsByProvider = initialCatalog
                 )
             }
 
@@ -2157,7 +2180,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeProviderId = providerId,
-                chatError = null
+                chatError = null,
+                modelFetchError = null
             )
         }
     }
@@ -2170,20 +2194,308 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 customProviders = updated,
                 activeProviderId = config.id,
                 chatError = null,
+                modelFetchError = null,
                 notificationMessage = "Activated ${config.name} (${config.apiKeys.size} RR keys)"
             )
         }
     }
 
     fun deleteCustomAiProvider(providerId: String) {
+        val wasBuiltIn = _uiState.value.customProviders.any { it.id == providerId && it.isBuiltIn }
         val updated = aiProviderStore.deleteProvider(providerId)
         val nextActive = aiProviderStore.getActiveProviderId()
         _uiState.update {
             it.copy(
                 customProviders = updated,
                 activeProviderId = nextActive,
-                notificationMessage = "Removed custom provider"
+                modelFetchError = null,
+                notificationMessage = if (wasBuiltIn) "Reset built-in provider to defaults" else "Removed custom provider"
             )
+        }
+    }
+
+    fun fetchModelsForActiveProvider() {
+        val providerId = _uiState.value.activeProviderId
+        if (_uiState.value.isFetchingModels) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isFetchingModels = true,
+                    modelFetchError = null
+                )
+            }
+            try {
+                val models = aiAgent.fetchAvailableModels(providerId)
+                val freeCount = models.count { it.isFree }
+                _uiState.update { state ->
+                    state.copy(
+                        isFetchingModels = false,
+                        modelFetchError = null,
+                        fetchedModelsByProvider = state.fetchedModelsByProvider + (providerId to models),
+                        notificationMessage = if (freeCount > 0) {
+                            "Fetched ${models.size} models ($freeCount free listed first)"
+                        } else {
+                            "Fetched ${models.size} models"
+                        }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isFetchingModels = false,
+                        modelFetchError = e.localizedMessage ?: "Failed to fetch models"
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectModelForActiveProvider(modelId: String) {
+        val cleaned = modelId.trim()
+        if (cleaned.isEmpty()) return
+        val activeId = _uiState.value.activeProviderId
+        if (activeId == AiProviderStore.FIREBASE_GEMINI_ID) {
+            aiProviderStore.setActiveGeminiModel(cleaned)
+            _uiState.update {
+                it.copy(
+                    activeGeminiModel = cleaned,
+                    chatError = null,
+                    notificationMessage = "Selected model $cleaned"
+                )
+            }
+        } else {
+            val target = _uiState.value.customProviders.find { it.id == activeId } ?: return
+            val updatedList = aiProviderStore.saveProvider(target.copy(modelName = cleaned))
+            _uiState.update {
+                it.copy(
+                    customProviders = updatedList,
+                    chatError = null,
+                    notificationMessage = "Selected ${target.name} model: $cleaned"
+                )
+            }
+        }
+    }
+
+    fun exportTelemetryPng() {
+        val snapshot = _uiState.value
+        val project = snapshot.activeProject ?: run {
+            _uiState.update { it.copy(notificationMessage = "No active project selected") }
+            return
+        }
+        val metrics = snapshot.epochMetrics
+        if (metrics.isEmpty()) {
+            _uiState.update { it.copy(notificationMessage = "Run training first to export telemetry PNG") }
+            return
+        }
+
+        val totalEpochs = maxOf(snapshot.epochs, metrics.size)
+        val modelName = snapshot.selectedTrainingModel?.name ?: "model"
+
+        viewModelScope.launch(Dispatchers.IO) {
+            var bitmap: Bitmap? = null
+            try {
+                if (!project.dir.exists()) project.dir.mkdirs()
+
+                val width = 1200
+                val height = 720
+                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+
+                // Background & Card Frame (Obsidian palette)
+                canvas.drawColor(Color.parseColor("#080B10"))
+                val cardRect = RectF(28f, 28f, width - 28f, height - 28f)
+                val cardFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#11161F")
+                    style = Paint.Style.FILL
+                }
+                val cardStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#243042")
+                    style = Paint.Style.STROKE
+                    strokeWidth = 2.5f
+                }
+                canvas.drawRoundRect(cardRect, 24f, 24f, cardFill)
+                canvas.drawRoundRect(cardRect, 24f, 24f, cardStroke)
+
+                // Header Texts
+                val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#00E5FF")
+                    textSize = 26f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+                val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#8B9BB4")
+                    textSize = 21f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+                }
+                canvas.drawText("EXECULAB • LIVE SGD TELEMETRY", 64f, 82f, titlePaint)
+                canvas.drawText("${project.name} / $modelName", 64f, 114f, subPaint)
+
+                val latest = metrics.last()
+                val amberColor = Color.parseColor("#FFB020")
+                val emeraldColor = Color.parseColor("#10B981")
+                val cyanColor = Color.parseColor("#00E5FF")
+
+                val legendLossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = amberColor
+                    textSize = 22f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+                val legendAccPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = emeraldColor
+                    textSize = 22f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+                val lossStr = String.format(Locale.US, "Loss: %.3f", latest.loss)
+                val accStr = String.format(Locale.US, "Acc: %.1f%%", latest.accuracy * 100f)
+                val accWidth = legendAccPaint.measureText(accStr)
+                val lossWidth = legendLossPaint.measureText(lossStr)
+                val accX = width - 64f - accWidth
+                val lossX = accX - 48f - lossWidth
+                canvas.drawCircle(lossX - 16f, 82f, 7f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = amberColor })
+                canvas.drawText(lossStr, lossX, 90f, legendLossPaint)
+                canvas.drawCircle(accX - 16f, 82f, 7f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = emeraldColor })
+                canvas.drawText(accStr, accX, 90f, legendAccPaint)
+
+                // Plot Area
+                val plotLeft = 104f
+                val plotTop = 144f
+                val plotRight = width - 64f
+                val plotBottom = height - 102f
+                val plotRect = RectF(plotLeft, plotTop, plotRight, plotBottom)
+                canvas.drawRoundRect(
+                    plotRect,
+                    16f,
+                    16f,
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0A0E14") }
+                )
+                canvas.drawRoundRect(
+                    plotRect,
+                    16f,
+                    16f,
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#1D2636")
+                        style = Paint.Style.STROKE
+                        strokeWidth = 2f
+                    }
+                )
+
+                val plotPadX = 24f
+                val plotPadY = 22f
+                val innerLeft = plotLeft + plotPadX
+                val innerTop = plotTop + plotPadY
+                val innerW = (plotRight - plotLeft) - (plotPadX * 2f)
+                val innerH = (plotBottom - plotTop) - (plotPadY * 2f)
+
+                val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#1E2633")
+                    strokeWidth = 1.5f
+                }
+                val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#64748B")
+                    textSize = 16f
+                    textAlign = Paint.Align.RIGHT
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+                }
+
+                val maxLoss = maxOf(1.5f, metrics.maxOfOrNull { it.loss } ?: 1.5f)
+                val gridLines = 4
+                for (i in 0..gridLines) {
+                    val y = innerTop + (innerH / gridLines) * i
+                    canvas.drawLine(plotLeft + 8f, y, plotRight - 8f, y, gridPaint)
+                    val pctLabel = "${100 - (i * 25)}%"
+                    canvas.drawText(pctLabel, plotLeft - 12f, y + 6f, axisPaint)
+                }
+
+                val n = maxOf(totalEpochs, metrics.size)
+                val xStep = innerW / maxOf(1, n - 1)
+                val lossPath = Path()
+                val accPath = Path()
+
+                val lossStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = amberColor
+                    style = Paint.Style.STROKE
+                    strokeWidth = 5f
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+                val accStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = emeraldColor
+                    style = Paint.Style.STROKE
+                    strokeWidth = 5f
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+                val lossDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = amberColor
+                    style = Paint.Style.FILL
+                }
+                val accDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = emeraldColor
+                    style = Paint.Style.FILL
+                }
+
+                metrics.forEachIndexed { idx, m ->
+                    val x = if (metrics.size == 1 && n == 1) innerLeft + innerW / 2f else innerLeft + idx * xStep
+                    val normLoss = (m.loss / maxLoss).coerceIn(0f, 1f)
+                    val yLoss = (innerTop + innerH) - (normLoss * innerH)
+                    val yAcc = (innerTop + innerH) - (m.accuracy.coerceIn(0f, 1f) * innerH)
+
+                    if (idx == 0) {
+                        lossPath.moveTo(x, yLoss)
+                        accPath.moveTo(x, yAcc)
+                    } else {
+                        lossPath.lineTo(x, yLoss)
+                        accPath.lineTo(x, yAcc)
+                    }
+
+                    canvas.drawCircle(x, yLoss, 6f, lossDotPaint)
+                    canvas.drawCircle(x, yAcc, 6f, accDotPaint)
+                }
+
+                if (metrics.size > 1) {
+                    canvas.drawPath(lossPath, lossStrokePaint)
+                    canvas.drawPath(accPath, accStrokePaint)
+                }
+
+                // Footer Metadata
+                val footerLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#CBD5E1")
+                    textSize = 20f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+                }
+                val footerBackendPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = cyanColor
+                    textSize = 20f
+                    textAlign = Paint.Align.RIGHT
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+                val footerText = "Epoch ${latest.epoch}/$totalEpochs  •  ${latest.samplesPerSec.toInt()} samples/s  •  MaxLoss ${String.format(Locale.US, "%.2f", maxLoss)}"
+                canvas.drawText(footerText, 64f, height - 56f, footerLeftPaint)
+                canvas.drawText(latest.backend, width - 64f, height - 56f, footerBackendPaint)
+
+                val safeModel = modelName
+                    .replace(Regex("[^a-zA-Z0-9_.-]"), "_")
+                    .removeSuffix(".pte")
+                    .ifBlank { "model" }
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val outFile = File(project.dir, "telemetry_${safeModel}_$ts.png")
+                FileOutputStream(outFile).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                }
+                refreshCrossProjectIndex()
+                _uiState.update {
+                    it.copy(notificationMessage = "Exported PNG to ${project.name}/${outFile.name}")
+                }
+            } catch (e: Exception) {
+                Log.e("ExecuLabViewModel", "Telemetry PNG export failed: ${e.message}", e)
+                _uiState.update {
+                    it.copy(notificationMessage = "PNG export failed: ${e.localizedMessage ?: "I/O error"}")
+                }
+            } finally {
+                bitmap?.recycle()
+            }
         }
     }
 

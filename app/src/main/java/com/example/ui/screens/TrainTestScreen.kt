@@ -27,9 +27,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
@@ -37,6 +39,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -105,6 +109,7 @@ fun TrainTestScreen(
     onStopTraining: () -> Unit,
     onSaveCheckpoint: () -> Unit,
     onRunValidation: () -> Unit,
+    onExportTelemetryPng: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val focusManager = LocalFocusManager.current
@@ -148,14 +153,17 @@ fun TrainTestScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
     ) {
-        // Config, Task Modality, Model & Dataset Selectors
+        // 1. Target & Config Compact Dropdown Selector Dock
         Card(
             colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
             border = BorderStroke(1.dp, ObsidianBorder),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -163,7 +171,7 @@ fun TrainTestScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "TRAINING TARGET & CONFIG",
+                            text = "TARGET & CONFIG",
                             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                             color = CyanVulkan
                         )
@@ -179,9 +187,7 @@ fun TrainTestScreen(
                             .testTag("save_training_config_button")
                             .defaultMinSize(minHeight = 36.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                if (uiState.configDirtyFromUi) AmberXNNPACK else ObsidianElevated
-                            )
+                            .background(if (uiState.configDirtyFromUi) AmberXNNPACK else ObsidianElevated)
                             .border(
                                 1.dp,
                                 if (uiState.configDirtyFromUi) AmberXNNPACK else ObsidianBorder,
@@ -200,7 +206,7 @@ fun TrainTestScreen(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (uiState.configDirtyFromUi) "Save Config*" else "Save Config",
+                                text = if (uiState.configDirtyFromUi) "Save*" else "Save",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = if (uiState.configDirtyFromUi) ObsidianVoid else TextPrimary
                             )
@@ -208,128 +214,122 @@ fun TrainTestScreen(
                     }
                 }
 
-                if (uiState.configsList.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(text = "Active Config:", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Single horizontal-scroll selector strip with dropdown pickers
+                var showModelMenu by remember { mutableStateOf(false) }
+                var showTrainMenu by remember { mutableStateOf(false) }
+                var showCfgMenu by remember { mutableStateOf(false) }
+                var showTaskMenu by remember { mutableStateOf(false) }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CompactDropdownPill(
+                        label = "Model",
+                        value = uiState.selectedTrainingModel?.name ?: "Select",
+                        accent = CyanVulkan,
+                        enabled = !uiState.isTraining && uiState.modelsList.isNotEmpty(),
+                        expanded = showModelMenu,
+                        onExpandChange = { showModelMenu = it }
                     ) {
-                        uiState.configsList.forEach { cfgFile ->
-                            val isSelected = cfgFile.file.absolutePath == uiState.selectedConfigFile?.file?.absolutePath
-                            Box(
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 34.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isSelected) PurpleTorch.copy(alpha = 0.22f) else ObsidianElevated)
-                                    .border(1.dp, if (isSelected) PurpleTorch else ObsidianBorder, RoundedCornerShape(6.dp))
-                                    .clickable(enabled = !uiState.isTraining) { onSelectConfig(cfgFile) }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = cfgFile.name,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                    color = if (isSelected) PurpleTorch else TextPrimary
+                        uiState.modelsList.forEach { model ->
+                            val isSel = model == uiState.selectedTrainingModel
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = model.name,
+                                        color = if (isSel) CyanVulkan else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showModelMenu = false
+                                    onSelectTrainingModel(model)
+                                }
+                            )
+                        }
+                    }
+
+                    CompactDropdownPill(
+                        label = "Train",
+                        value = uiState.selectedDataset?.name ?: "Select",
+                        accent = EmeraldValid,
+                        enabled = !uiState.isTraining && uiState.datasetsList.isNotEmpty(),
+                        expanded = showTrainMenu,
+                        onExpandChange = { showTrainMenu = it }
+                    ) {
+                        uiState.datasetsList.forEach { ds ->
+                            val isSel = ds == uiState.selectedDataset
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = ds.name,
+                                        color = if (isSel) EmeraldValid else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showTrainMenu = false
+                                    onSelectDataset(ds)
+                                }
+                            )
+                        }
+                    }
+
+                    if (uiState.configsList.isNotEmpty()) {
+                        CompactDropdownPill(
+                            label = "Cfg",
+                            value = uiState.selectedConfigFile?.name ?: "Config",
+                            accent = PurpleTorch,
+                            enabled = !uiState.isTraining,
+                            expanded = showCfgMenu,
+                            onExpandChange = { showCfgMenu = it }
+                        ) {
+                            uiState.configsList.forEach { cfgFile ->
+                                val isSel = cfgFile.file.absolutePath == uiState.selectedConfigFile?.file?.absolutePath
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = cfgFile.name,
+                                            color = if (isSel) PurpleTorch else TextPrimary,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showCfgMenu = false
+                                        onSelectConfig(cfgFile)
+                                    }
                                 )
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(text = "Task Modality:", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ModelTaskType.entries.forEach { task ->
-                        val isSelected = cfg.taskType == task
-                        Box(
-                            modifier = Modifier
-                                .testTag("task_chip_${task.key}")
-                                .defaultMinSize(minHeight = 34.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) AmberXNNPACK.copy(alpha = 0.2f) else ObsidianElevated)
-                                .border(1.dp, if (isSelected) AmberXNNPACK else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable(enabled = !uiState.isTraining) {
+                    CompactDropdownPill(
+                        label = "Task",
+                        value = cfg.taskType.label,
+                        accent = AmberXNNPACK,
+                        enabled = !uiState.isTraining,
+                        expanded = showTaskMenu,
+                        onExpandChange = { showTaskMenu = it }
+                    ) {
+                        ModelTaskType.entries.forEach { task ->
+                            val isSel = cfg.taskType == task
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = task.label,
+                                        color = if (isSel) AmberXNNPACK else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showTaskMenu = false
                                     onUpdateConfig { cur -> cur.copy(taskType = task) }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = task.label,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (isSelected) AmberXNNPACK else TextPrimary
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(text = "Target ExecuTorch Graph:", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    uiState.modelsList.forEach { model ->
-                        val isSelected = model == uiState.selectedTrainingModel
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 36.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) CyanVulkan.copy(alpha = 0.2f) else ObsidianElevated)
-                                .border(1.dp, if (isSelected) CyanVulkan else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable(enabled = !uiState.isTraining) { onSelectTrainingModel(model) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = model.name,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (isSelected) CyanVulkan else TextPrimary
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(text = "Training Dataset:", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    uiState.datasetsList.forEach { dataset ->
-                        val isSelected = dataset == uiState.selectedDataset
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 36.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) EmeraldValid.copy(alpha = 0.2f) else ObsidianElevated)
-                                .border(1.dp, if (isSelected) EmeraldValid else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable(enabled = !uiState.isTraining) { onSelectDataset(dataset) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = dataset.name,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (isSelected) EmeraldValid else TextPrimary
+                                },
+                                modifier = Modifier.testTag("task_chip_${task.key}")
                             )
                         }
                     }
@@ -337,9 +337,9 @@ fun TrainTestScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Hyperparameter Strip (Presets + Custom Numeric Inputs)
+        // 2. Unified 1-Row Multi-Column Hyperparameter Strip (Direct Input + Preset Dropdowns)
         Card(
             colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
             border = BorderStroke(1.dp, ObsidianBorder),
@@ -347,7 +347,7 @@ fun TrainTestScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
@@ -360,246 +360,144 @@ fun TrainTestScreen(
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
                         color = AmberXNNPACK
                     )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(ObsidianVoid)
-                            .border(1.dp, ObsidianBorder, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = "${uiState.epochs}ep • lr ${formatLearningRate(uiState.learningRate)} • b${uiState.batchSize}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = CyanVulkan
-                        )
-                    }
+                    Text(
+                        text = "${uiState.epochs}ep • lr ${formatLearningRate(uiState.learningRate)} • b${uiState.batchSize}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = CyanVulkan
+                    )
                 }
 
-                // Epochs Row (1..500)
                 val epochsParsed = epochsText.toIntOrNull()
                 val epochsInvalid = epochsText.isNotEmpty() && (epochsParsed == null || epochsParsed !in 1..500)
-                HyperparamInputRow(
-                    label = "Epochs",
-                    rangeHint = "1-500",
-                    presets = listOf(10, 25, 35, 50, 100),
-                    presetLabel = { it.toString() },
-                    isPresetSelected = { it == uiState.epochs },
-                    onSelectPreset = { ep ->
-                        epochsText = ep.toString()
-                        onSetHyperparams(ep, null, null)
-                        focusManager.clearFocus()
-                    },
-                    textValue = epochsText,
-                    onTextChange = { raw ->
-                        val filtered = raw.filter { it.isDigit() }.take(4)
-                        epochsText = filtered
-                        filtered.toIntOrNull()?.let { parsed ->
-                            if (parsed in 1..500) {
-                                onSetHyperparams(parsed, null, null)
-                            }
-                        }
-                    },
-                    onFocusChanged = { focused ->
-                        epochsFocused = focused
-                        if (!focused) {
-                            val clamped = (epochsText.toIntOrNull() ?: uiState.epochs).coerceIn(1, 500)
-                            epochsText = clamped.toString()
-                            onSetHyperparams(clamped, null, null)
-                        }
-                    },
-                    isError = epochsInvalid || (epochsFocused && epochsText.isEmpty()),
-                    isFocused = epochsFocused,
-                    enabled = !uiState.isTraining,
-                    keyboardType = KeyboardType.Number,
-                    placeholder = "35",
-                    testTag = "input_epochs",
-                    onDone = { focusManager.clearFocus() }
-                )
-
-                // Learning Rate Row (0.00001..1.0)
                 val lrParsed = lrText.toFloatOrNull()
                 val lrInvalid = lrText.isNotEmpty() && (lrParsed == null || lrParsed < 0.00001f || lrParsed > 1.0f)
-                HyperparamInputRow(
-                    label = "LR",
-                    rangeHint = "1e-5..1",
-                    presets = listOf(0.005f, 0.01f, 0.05f, 0.08f, 0.1f),
-                    presetLabel = { formatLearningRate(it) },
-                    isPresetSelected = { abs(uiState.learningRate - it) < 1e-6f },
-                    onSelectPreset = { lr ->
-                        lrText = formatLearningRate(lr)
-                        onSetHyperparams(null, lr, null)
-                        focusManager.clearFocus()
-                    },
-                    textValue = lrText,
-                    onTextChange = { raw ->
-                        val sanitized = sanitizeDecimalInput(raw)
-                        lrText = sanitized
-                        sanitized.toFloatOrNull()?.let { parsed ->
-                            if (parsed in 0.00001f..1.0f) {
-                                onSetHyperparams(null, parsed, null)
-                            }
-                        }
-                    },
-                    onFocusChanged = { focused ->
-                        lrFocused = focused
-                        if (!focused) {
-                            val clamped = (lrText.toFloatOrNull() ?: uiState.learningRate).coerceIn(0.00001f, 1.0f)
-                            lrText = formatLearningRate(clamped)
-                            onSetHyperparams(null, clamped, null)
-                        }
-                    },
-                    isError = lrInvalid || (lrFocused && lrText.isEmpty()),
-                    isFocused = lrFocused,
-                    enabled = !uiState.isTraining,
-                    keyboardType = KeyboardType.Decimal,
-                    placeholder = "0.08",
-                    testTag = "input_learning_rate",
-                    onDone = { focusManager.clearFocus() }
-                )
-
-                // Batch Size Row (1..512)
                 val batchParsed = batchText.toIntOrNull()
                 val batchInvalid = batchText.isNotEmpty() && (batchParsed == null || batchParsed !in 1..512)
-                HyperparamInputRow(
-                    label = "Batch",
-                    rangeHint = "1-512",
-                    presets = listOf(4, 8, 16, 32, 64),
-                    presetLabel = { it.toString() },
-                    isPresetSelected = { it == uiState.batchSize },
-                    onSelectPreset = { bs ->
-                        batchText = bs.toString()
-                        onSetHyperparams(null, null, bs)
-                        focusManager.clearFocus()
-                    },
-                    textValue = batchText,
-                    onTextChange = { raw ->
-                        val filtered = raw.filter { it.isDigit() }.take(4)
-                        batchText = filtered
-                        filtered.toIntOrNull()?.let { parsed ->
-                            if (parsed in 1..512) {
-                                onSetHyperparams(null, null, parsed)
-                            }
-                        }
-                    },
-                    onFocusChanged = { focused ->
-                        batchFocused = focused
-                        if (!focused) {
-                            val clamped = (batchText.toIntOrNull() ?: uiState.batchSize).coerceIn(1, 512)
-                            batchText = clamped.toString()
-                            onSetHyperparams(null, null, clamped)
-                        }
-                    },
-                    isError = batchInvalid || (batchFocused && batchText.isEmpty()),
-                    isFocused = batchFocused,
-                    enabled = !uiState.isTraining,
-                    keyboardType = KeyboardType.Number,
-                    placeholder = "16",
-                    testTag = "input_batch_size",
-                    onDone = { focusManager.clearFocus() }
-                )
-            }
-        }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Live Canvas Training Telemetry Chart
-        Card(
-            colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
-            border = BorderStroke(1.dp, ObsidianBorder),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "LIVE SGD TELEMETRY",
-                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
-                        color = TextPrimary
+                    CompactHyperparamTile(
+                        label = "Epochs",
+                        rangeHint = "1-500",
+                        presets = listOf(10, 25, 35, 50, 100),
+                        presetLabel = { it.toString() },
+                        isPresetSelected = { it == uiState.epochs },
+                        onSelectPreset = { ep ->
+                            epochsText = ep.toString()
+                            onSetHyperparams(ep, null, null)
+                            focusManager.clearFocus()
+                        },
+                        textValue = epochsText,
+                        onTextChange = { raw ->
+                            val filtered = raw.filter { it.isDigit() }.take(4)
+                            epochsText = filtered
+                            filtered.toIntOrNull()?.let { parsed ->
+                                if (parsed in 1..500) onSetHyperparams(parsed, null, null)
+                            }
+                        },
+                        onFocusChanged = { focused ->
+                            epochsFocused = focused
+                            if (!focused) {
+                                val clamped = (epochsText.toIntOrNull() ?: uiState.epochs).coerceIn(1, 500)
+                                epochsText = clamped.toString()
+                                onSetHyperparams(clamped, null, null)
+                            }
+                        },
+                        isError = epochsInvalid || (epochsFocused && epochsText.isEmpty()),
+                        isFocused = epochsFocused,
+                        enabled = !uiState.isTraining,
+                        keyboardType = KeyboardType.Number,
+                        placeholder = "35",
+                        testTag = "input_epochs",
+                        onDone = { focusManager.clearFocus() },
+                        modifier = Modifier.weight(1f)
                     )
 
-                    val latest = uiState.epochMetrics.lastOrNull()
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(AmberXNNPACK))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Loss: ${if (latest != null) String.format(Locale.US, "%.3f", latest.loss) else "--"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AmberXNNPACK
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(EmeraldValid))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Acc: ${if (latest != null) String.format(Locale.US, "%.1f%%", latest.accuracy * 100) else "--"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldValid
-                        )
-                    }
-                }
+                    CompactHyperparamTile(
+                        label = "LR",
+                        rangeHint = "1e-5..1",
+                        presets = listOf(0.005f, 0.01f, 0.05f, 0.08f, 0.1f),
+                        presetLabel = { formatLearningRate(it) },
+                        isPresetSelected = { abs(uiState.learningRate - it) < 1e-6f },
+                        onSelectPreset = { lr ->
+                            lrText = formatLearningRate(lr)
+                            onSetHyperparams(null, lr, null)
+                            focusManager.clearFocus()
+                        },
+                        textValue = lrText,
+                        onTextChange = { raw ->
+                            val sanitized = sanitizeDecimalInput(raw)
+                            lrText = sanitized
+                            sanitized.toFloatOrNull()?.let { parsed ->
+                                if (parsed in 0.00001f..1.0f) onSetHyperparams(null, parsed, null)
+                            }
+                        },
+                        onFocusChanged = { focused ->
+                            lrFocused = focused
+                            if (!focused) {
+                                val clamped = (lrText.toFloatOrNull() ?: uiState.learningRate).coerceIn(0.00001f, 1.0f)
+                                lrText = formatLearningRate(clamped)
+                                onSetHyperparams(null, clamped, null)
+                            }
+                        },
+                        isError = lrInvalid || (lrFocused && lrText.isEmpty()),
+                        isFocused = lrFocused,
+                        enabled = !uiState.isTraining,
+                        keyboardType = KeyboardType.Decimal,
+                        placeholder = "0.08",
+                        testTag = "input_learning_rate",
+                        onDone = { focusManager.clearFocus() },
+                        modifier = Modifier.weight(1f)
+                    )
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(170.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(ObsidianVoid)
-                        .border(1.dp, ObsidianSubtle, RoundedCornerShape(8.dp))
-                        .padding(10.dp)
-                ) {
-                    if (uiState.epochMetrics.isEmpty()) {
-                        Text(
-                            text = "Press 'Train On-Device' to run C++17 mini-batch SGD backpropagation and persist updated weights to the selected trainable .pte.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextMuted,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                    } else {
-                        TrainingCurvesCanvas(
-                            metrics = uiState.epochMetrics,
-                            totalEpochs = uiState.epochs
-                        )
-                    }
-                }
-
-                if (uiState.epochMetrics.isNotEmpty()) {
-                    val latestMetric = uiState.epochMetrics.last()
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Epoch ${latestMetric.epoch}/${uiState.epochs}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary
-                        )
-                        Text(
-                            text = "${latestMetric.samplesPerSec.toInt()} samples/s",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CyanVulkan
-                        )
-                        Text(
-                            text = latestMetric.backend.take(18),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextMuted
-                        )
-                    }
+                    CompactHyperparamTile(
+                        label = "Batch",
+                        rangeHint = "1-512",
+                        presets = listOf(4, 8, 16, 32, 64),
+                        presetLabel = { it.toString() },
+                        isPresetSelected = { it == uiState.batchSize },
+                        onSelectPreset = { bs ->
+                            batchText = bs.toString()
+                            onSetHyperparams(null, null, bs)
+                            focusManager.clearFocus()
+                        },
+                        textValue = batchText,
+                        onTextChange = { raw ->
+                            val filtered = raw.filter { it.isDigit() }.take(4)
+                            batchText = filtered
+                            filtered.toIntOrNull()?.let { parsed ->
+                                if (parsed in 1..512) onSetHyperparams(null, null, parsed)
+                            }
+                        },
+                        onFocusChanged = { focused ->
+                            batchFocused = focused
+                            if (!focused) {
+                                val clamped = (batchText.toIntOrNull() ?: uiState.batchSize).coerceIn(1, 512)
+                                batchText = clamped.toString()
+                                onSetHyperparams(null, null, clamped)
+                            }
+                        },
+                        isError = batchInvalid || (batchFocused && batchText.isEmpty()),
+                        isFocused = batchFocused,
+                        enabled = !uiState.isTraining,
+                        keyboardType = KeyboardType.Number,
+                        placeholder = "16",
+                        testTag = "input_batch_size",
+                        onDone = { focusManager.clearFocus() },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Action Buttons: Start / Stop + Save Checkpoint
+        // 3. Action Buttons: Start / Stop + Save Checkpoint
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -668,16 +566,176 @@ fun TrainTestScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Validation Benchmark Card
+        // 4. Live Canvas Training Telemetry Chart (with zero-vertical-space floating PNG export overlay)
         Card(
             colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
             border = BorderStroke(1.dp, ObsidianBorder),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "LIVE SGD TELEMETRY",
+                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.sp),
+                        color = TextPrimary
+                    )
+
+                    val latest = uiState.epochMetrics.lastOrNull()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(AmberXNNPACK))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Loss: ${if (latest != null) String.format(Locale.US, "%.3f", latest.loss) else "--"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberXNNPACK
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(EmeraldValid))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Acc: ${if (latest != null) String.format(Locale.US, "%.1f%%", latest.accuracy * 100) else "--"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldValid
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(148.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianVoid)
+                        .border(1.dp, ObsidianSubtle, RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                ) {
+                    if (uiState.epochMetrics.isEmpty()) {
+                        Text(
+                            text = "Press 'Train On-Device' to run Vulkan GPU / XNNPACK mini-batch SGD backpropagation and persist updated weights to the selected trainable .pte.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        TrainingCurvesCanvas(
+                            metrics = uiState.epochMetrics,
+                            totalEpochs = uiState.epochs
+                        )
+
+                        // Zero-vertical-space floating PNG export pill inside telemetry canvas
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .testTag("export_telemetry_png_button")
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .clickable { onExportTelemetryPng() },
+                            contentAlignment = Alignment.TopEnd
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ObsidianSurface.copy(alpha = 0.88f))
+                                    .border(1.dp, CyanVulkan.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FileDownload,
+                                    contentDescription = "Export Training Telemetry PNG",
+                                    tint = CyanVulkan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "PNG",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = CyanVulkan
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (uiState.epochMetrics.isNotEmpty()) {
+                    val latestMetric = uiState.epochMetrics.last()
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(ObsidianVoid)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "Epoch ${latestMetric.epoch}/${uiState.epochs}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(ObsidianVoid)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "${latestMetric.samplesPerSec.toInt()} samples/s",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanVulkan
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(ObsidianVoid)
+                                .border(
+                                    1.dp,
+                                    if (latestMetric.backend.contains("Vulkan")) CyanVulkan.copy(alpha = 0.45f) else ObsidianBorder,
+                                    RoundedCornerShape(5.dp)
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = latestMetric.backend,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (latestMetric.backend.contains("Vulkan")) EmeraldValid else TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 5. Compact Validation Benchmark Card (Single Inline Controls Bar + KPI Row)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = ObsidianSurface),
+            border = BorderStroke(1.dp, ObsidianBorder),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -722,111 +780,173 @@ fun TrainTestScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                // Inline Validation Dataset + Target% + Samples Selector Bar
+                var showValDsMenu by remember { mutableStateOf(false) }
+                var showSamplesMenu by remember { mutableStateOf(false) }
+                var showTargetMenu by remember { mutableStateOf(false) }
+                val targetFocusRequester = remember { FocusRequester() }
+                val targetPctParsed = targetAccText.toIntOrNull()
+                val targetPctInvalid = targetAccText.isNotEmpty() && (targetPctParsed == null || targetPctParsed !in 5..100)
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    uiState.datasetsList.forEach { ds ->
-                        val isSel = ds == uiState.selectedValDataset
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 32.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSel) EmeraldValid.copy(alpha = 0.16f) else ObsidianElevated)
-                                .border(1.dp, if (isSel) EmeraldValid else ObsidianBorder, RoundedCornerShape(6.dp))
-                                .clickable { onSelectValDataset(ds) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(ds.name, style = MaterialTheme.typography.labelSmall, color = if (isSel) EmeraldValid else TextSecondary)
+                    CompactDropdownPill(
+                        label = "Val",
+                        value = uiState.selectedValDataset?.name ?: "Select",
+                        accent = EmeraldValid,
+                        enabled = !uiState.isTraining && uiState.datasetsList.isNotEmpty(),
+                        expanded = showValDsMenu,
+                        onExpandChange = { showValDsMenu = it }
+                    ) {
+                        uiState.datasetsList.forEach { ds ->
+                            val isSel = ds == uiState.selectedValDataset
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = ds.name,
+                                        color = if (isSel) EmeraldValid else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showValDsMenu = false
+                                    onSelectValDataset(ds)
+                                }
+                            )
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Interactive Validation Config Controls
-                val targetPctParsed = targetAccText.toIntOrNull()
-                val targetPctInvalid = targetAccText.isNotEmpty() && (targetPctParsed == null || targetPctParsed !in 5..100)
-                HyperparamInputRow(
-                    label = "Target%",
-                    rangeHint = "5-100",
-                    presets = listOf(70, 80, 90, 95),
-                    presetLabel = { "$it%" },
-                    isPresetSelected = { (cfg.valTargetAccuracy * 100f).roundToInt() == it },
-                    onSelectPreset = { pct ->
-                        targetAccText = pct.toString()
-                        onUpdateConfig { cur -> cur.copy(valTargetAccuracy = pct / 100f) }
-                        focusManager.clearFocus()
-                    },
-                    textValue = targetAccText,
-                    onTextChange = { raw ->
-                        val filtered = raw.filter { it.isDigit() }.take(3)
-                        targetAccText = filtered
-                        filtered.toIntOrNull()?.let { parsed ->
-                            if (parsed in 5..100) {
-                                onUpdateConfig { cur -> cur.copy(valTargetAccuracy = parsed / 100f) }
-                            }
-                        }
-                    },
-                    onFocusChanged = { focused ->
-                        targetAccFocused = focused
-                        if (!focused) {
-                            val clamped = (targetAccText.toIntOrNull() ?: (cfg.valTargetAccuracy * 100f).roundToInt()).coerceIn(5, 100)
-                            targetAccText = clamped.toString()
-                            onUpdateConfig { cur -> cur.copy(valTargetAccuracy = clamped / 100f) }
-                        }
-                    },
-                    isError = targetPctInvalid || (targetAccFocused && targetAccText.isEmpty()),
-                    isFocused = targetAccFocused,
-                    enabled = !uiState.isTraining,
-                    keyboardType = KeyboardType.Number,
-                    placeholder = "80",
-                    testTag = "input_val_target_acc",
-                    onDone = { focusManager.clearFocus() }
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(text = "Eval Samples:", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf(0 to "All", 50 to "50", 200 to "200", 500 to "500").forEach { (limitVal, lbl) ->
-                            val isSel = cfg.maxEvalSamples == limitVal
+                    // Inline Target% Input + Presets Dropdown
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 36.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianElevated)
+                                .border(
+                                    1.dp,
+                                    if (targetPctInvalid || (targetAccFocused && targetAccText.isEmpty())) CrimsonAlert else ObsidianBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(start = 8.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(text = "Target%:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Spacer(modifier = Modifier.width(4.dp))
                             Box(
                                 modifier = Modifier
-                                    .defaultMinSize(minHeight = 32.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isSel) EmeraldValid else ObsidianElevated)
-                                    .border(1.dp, if (isSel) EmeraldValid else ObsidianBorder, RoundedCornerShape(6.dp))
-                                    .clickable(enabled = !uiState.isTraining) {
-                                        onUpdateConfig { cur -> cur.copy(maxEvalSamples = limitVal) }
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .width(44.dp)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(ObsidianVoid)
+                                    .clickable(enabled = !uiState.isTraining) { targetFocusRequester.requestFocus() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = lbl,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium),
-                                    color = if (isSel) ObsidianVoid else TextPrimary
+                                BasicTextField(
+                                    value = targetAccText,
+                                    onValueChange = { raw ->
+                                        val filtered = raw.filter { it.isDigit() }.take(3)
+                                        targetAccText = filtered
+                                        filtered.toIntOrNull()?.let { parsed ->
+                                            if (parsed in 5..100) {
+                                                onUpdateConfig { cur -> cur.copy(valTargetAccuracy = parsed / 100f) }
+                                            }
+                                        }
+                                    },
+                                    enabled = !uiState.isTraining,
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center,
+                                        color = EmeraldValid
+                                    ),
+                                    cursorBrush = SolidColor(CyanVulkan),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Number,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(targetFocusRequester)
+                                        .onFocusChanged { focusState ->
+                                            val focused = focusState.isFocused
+                                            targetAccFocused = focused
+                                            if (!focused) {
+                                                val clamped = (targetAccText.toIntOrNull() ?: (cfg.valTargetAccuracy * 100f).roundToInt()).coerceIn(5, 100)
+                                                targetAccText = clamped.toString()
+                                                onUpdateConfig { cur -> cur.copy(valTargetAccuracy = clamped / 100f) }
+                                            }
+                                        }
+                                        .testTag("input_val_target_acc")
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.ArrowDropDown,
+                                contentDescription = "Target Presets",
+                                tint = TextSecondary,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clickable(enabled = !uiState.isTraining) { showTargetMenu = true }
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showTargetMenu,
+                            onDismissRequest = { showTargetMenu = false },
+                            containerColor = ObsidianElevated
+                        ) {
+                            listOf(70, 80, 90, 95).forEach { pct ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "$pct%",
+                                            color = if ((cfg.valTargetAccuracy * 100f).roundToInt() == pct) EmeraldValid else TextPrimary
+                                        )
+                                    },
+                                    onClick = {
+                                        showTargetMenu = false
+                                        targetAccText = pct.toString()
+                                        onUpdateConfig { cur -> cur.copy(valTargetAccuracy = pct / 100f) }
+                                        focusManager.clearFocus()
+                                    }
                                 )
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                    CompactDropdownPill(
+                        label = "Samples",
+                        value = if (cfg.maxEvalSamples == 0) "All" else "${cfg.maxEvalSamples}",
+                        accent = CyanVulkan,
+                        enabled = !uiState.isTraining,
+                        expanded = showSamplesMenu,
+                        onExpandChange = { showSamplesMenu = it }
+                    ) {
+                        listOf(0 to "All", 50 to "50", 200 to "200", 500 to "500").forEach { (limitVal, lbl) ->
+                            val isSel = cfg.maxEvalSamples == limitVal
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = lbl,
+                                        color = if (isSel) CyanVulkan else TextPrimary,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    showSamplesMenu = false
+                                    onUpdateConfig { cur -> cur.copy(maxEvalSamples = limitVal) }
+                                }
+                            )
+                        }
+                    }
+                }
 
                 uiState.validationSummary?.let { valSummary ->
                     val passed = valSummary.accuracy >= cfg.valTargetAccuracy
@@ -855,8 +975,8 @@ fun TrainTestScreen(
                     }
                 } ?: run {
                     Text(
-                        text = "Select a validation dataset above and tap 'Evaluate Set' to benchmark accuracy, loss, and latency.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "Select validation CSV & tap 'Evaluate Set' to benchmark accuracy, loss, and latency.",
+                        style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )
                 }
@@ -868,19 +988,69 @@ fun TrainTestScreen(
 }
 
 @Composable
+private fun CompactDropdownPill(
+    label: String,
+    value: String,
+    accent: Color,
+    enabled: Boolean,
+    expanded: Boolean,
+    onExpandChange: (Boolean) -> Unit,
+    menuContent: @Composable () -> Unit
+) {
+    Box {
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled) { onExpandChange(true) }
+                .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "$label:",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = accent,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = "Select $label",
+                tint = accent,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandChange(false) },
+            containerColor = ObsidianElevated
+        ) {
+            menuContent()
+        }
+    }
+}
+
+@Composable
 private fun ValKpiCard(title: String, value: String, accent: Color, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(ObsidianVoid)
             .border(1.dp, ObsidianBorder, RoundedCornerShape(8.dp))
-            .padding(10.dp),
+            .padding(horizontal = 8.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(text = title, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(text = value, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = accent)
+            Text(text = value, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = accent)
         }
     }
 }
@@ -937,7 +1107,7 @@ private fun TrainingCurvesCanvas(metrics: List<EpochMetric>, totalEpochs: Int) {
 }
 
 @Composable
-private fun <T> HyperparamInputRow(
+private fun <T> CompactHyperparamTile(
     label: String,
     rangeHint: String,
     presets: List<T>,
@@ -953,24 +1123,29 @@ private fun <T> HyperparamInputRow(
     keyboardType: KeyboardType,
     placeholder: String,
     testTag: String,
-    onDone: () -> Unit
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val fieldFocusRequester = remember { FocusRequester() }
+    var showPresetsMenu by remember { mutableStateOf(false) }
     val borderColor = when {
         isError -> CrimsonAlert
         isFocused -> CyanVulkan
         else -> ObsidianBorder
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Column(modifier = Modifier.width(54.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = TextPrimary
             )
             Text(
@@ -980,99 +1155,97 @@ private fun <T> HyperparamInputRow(
             )
         }
 
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            presets.forEach { preset ->
-                val isSel = isPresetSelected(preset)
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 36.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isSel) CyanVulkan else ObsidianElevated)
-                        .border(
-                            1.dp,
-                            if (isSel) CyanVulkan else ObsidianBorder,
-                            RoundedCornerShape(6.dp)
-                        )
-                        .clickable(enabled = enabled) { onSelectPreset(preset) }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = presetLabel(preset),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                        ),
-                        color = if (isSel) ObsidianVoid else TextPrimary
-                    )
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .width(78.dp)
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = enabled) { fieldFocusRequester.requestFocus() },
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
+        Box {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(38.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(ObsidianVoid)
                     .border(1.dp, borderColor, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center
+                    .padding(start = 8.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                BasicTextField(
-                    value = textValue,
-                    onValueChange = onTextChange,
-                    enabled = enabled,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.labelMedium.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                        color = if (enabled) TextPrimary else TextMuted
-                    ),
-                    cursorBrush = SolidColor(CyanVulkan),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = keyboardType,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(onDone = { onDone() }),
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(fieldFocusRequester)
-                        .onFocusChanged { onFocusChanged(it.isFocused) }
-                        .testTag(testTag),
-                    decorationBox = { innerTextField ->
-                        Box(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentAlignment = Alignment.Center
-                        ) {
+                        .weight(1f)
+                        .clickable(enabled = enabled) { fieldFocusRequester.requestFocus() },
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    BasicTextField(
+                        value = textValue,
+                        onValueChange = onTextChange,
+                        enabled = enabled,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = if (enabled) TextPrimary else TextMuted
+                        ),
+                        cursorBrush = SolidColor(CyanVulkan),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = keyboardType,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { onDone() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(fieldFocusRequester)
+                            .onFocusChanged { onFocusChanged(it.isFocused) }
+                            .testTag(testTag),
+                        decorationBox = { innerTextField ->
                             if (textValue.isEmpty()) {
                                 Text(
                                     text = placeholder,
                                     style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        textAlign = TextAlign.Center
+                                        fontFamily = FontFamily.Monospace
                                     ),
                                     color = TextMuted
                                 )
                             }
                             innerTextField()
                         }
-                    }
-                )
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = enabled) { showPresetsMenu = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowDropDown,
+                        contentDescription = "$label presets",
+                        tint = CyanVulkan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            DropdownMenu(
+                expanded = showPresetsMenu,
+                onDismissRequest = { showPresetsMenu = false },
+                containerColor = ObsidianElevated
+            ) {
+                presets.forEach { preset ->
+                    val isSel = isPresetSelected(preset)
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = presetLabel(preset),
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isSel) CyanVulkan else TextPrimary,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        onClick = {
+                            showPresetsMenu = false
+                            onSelectPreset(preset)
+                        }
+                    )
+                }
             }
         }
     }

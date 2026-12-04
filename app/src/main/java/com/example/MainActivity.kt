@@ -525,6 +525,8 @@ class MainActivity : ComponentActivity() {
                             onSelectProvider = { viewModel.selectAiProvider(it) },
                             onSaveCustomProvider = { viewModel.saveCustomAiProvider(it) },
                             onDeleteCustomProvider = { viewModel.deleteCustomAiProvider(it) },
+                            onFetchModels = { viewModel.fetchModelsForActiveProvider() },
+                            onSelectModel = { viewModel.selectModelForActiveProvider(it) },
                             onNotify = { msg -> viewModel.showNotification(msg) }
                         )
                     }
@@ -582,7 +584,8 @@ private fun StudioTabContent(
                         onStartTraining = { viewModel.startTraining() },
                         onStopTraining = { viewModel.stopTraining() },
                         onSaveCheckpoint = { viewModel.saveTrainingCheckpoint() },
-                        onRunValidation = { viewModel.evaluateValidationDataset() }
+                        onRunValidation = { viewModel.evaluateValidationDataset() },
+                        onExportTelemetryPng = { viewModel.exportTelemetryPng() }
                     )
                 }
                 AppTab.INFERENCE -> {

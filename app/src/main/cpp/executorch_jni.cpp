@@ -14,10 +14,9 @@
 #include <cctype>
 #include <cstring>
 #include <unistd.h>
-#include <sys/system_properties.h>
 #include <android/log.h>
-#include <vulkan/vulkan.h>
-#include <dlfcn.h>
+
+#include "vulkan_compute_engine.h"
 
 #define TAG "ExecuTorchEngineNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -25,6 +24,8 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 
 namespace {
+
+static execulab_vk::VulkanComputeEngine g_vulkan;
 
 std::string escapeJson(const std::string& input) {
     std::string out;
@@ -58,16 +59,6 @@ std::string trimCr(std::string s) {
     }
     return s.substr(start);
 }
-
-struct VulkanDeviceInfo {
-    bool supported{false};
-    std::string deviceName{"Host CPU (No Vulkan ICD)"};
-    uint32_t apiVersion{0};
-    uint32_t driverVersion{0};
-    bool hasComputeQueue{false};
-    uint32_t queueFamilyIndex{0};
-    std::string deviceTypeStr{"CPU Fallback"};
-};
 
 struct LayerMetrics {
     std::string layerName;
@@ -129,6 +120,7 @@ public:
 
         isLoaded = true;
         isTrainable = true;
+        g_vulkan.markWeightsDirty();
     }
 
     LoadedModelInfo loadFromFile(const std::string& path) {
@@ -182,6 +174,7 @@ public:
                 isTrainable = true;
                 info.isCustomTrainable = true;
                 info.isFlatBufferPte = false;
+                g_vulkan.markWeightsDirty();
                 LOGI("Loaded ET12 trainable model %s: in=%d, hid=%d, out=%d", path.c_str(), inputDim, hiddenDim, outputDim);
             } else {
                 initWeightsUnlocked(4, 16, 3);
@@ -224,20 +217,40 @@ public:
         return true;
     }
 
-    std::vector<float> forward(const std::vector<float>& rawInput, bool useVulkan, std::vector<LayerMetrics>& metrics) {
+    std::vector<float> forward(
+        const std::vector<float>& rawInput,
+        bool wantVulkan,
+        std::vector<LayerMetrics>& metrics,
+        bool& outUsedVulkan
+    ) {
         std::lock_guard<std::mutex> lock(engineMutex);
         metrics.clear();
+        outUsedVulkan = false;
 
         std::vector<float> input = rawInput;
         if (static_cast<int>(input.size()) < inputDim) {
             input.resize(inputDim, 0.0f);
+        } else if (static_cast<int>(input.size()) > inputDim) {
+            input.resize(inputDim);
+        }
+
+        if (wantVulkan && g_vulkan.ensureInitialized()) {
+            std::vector<float> gpuProbs;
+            float l1Ms = 0.0f, l2Ms = 0.0f, smMs = 0.0f;
+            if (g_vulkan.runForwardGpu(inputDim, hiddenDim, outputDim, W1, b1, W2, b2, input, gpuProbs, l1Ms, l2Ms, smMs)) {
+                metrics.push_back({"linear1_relu", l1Ms, "Vulkan GPU"});
+                metrics.push_back({"linear2", l2Ms, "Vulkan GPU"});
+                metrics.push_back({"softmax", smMs, "Vulkan GPU"});
+                outUsedVulkan = true;
+                return gpuProbs;
+            }
+            LOGW("Vulkan GPU forward pass failed; falling back to XNNPACK CPU");
         }
 
         std::vector<float> hidden(hiddenDim, 0.0f);
         std::vector<float> output(outputDim, 0.0f);
 
         auto t0 = std::chrono::high_resolution_clock::now();
-        std::string delegate1 = useVulkan ? "Vulkan GPU" : "XNNPACK CPU";
         for (int h = 0; h < hiddenDim; ++h) {
             float sum = b1[h];
             const float* w1Row = &W1[h * inputDim];
@@ -250,10 +263,9 @@ public:
             hidden[h] = std::max(0.0f, sum);
         }
         auto t1 = std::chrono::high_resolution_clock::now();
-        metrics.push_back({"linear1_relu", std::chrono::duration<float, std::milli>(t1 - t0).count(), delegate1});
+        metrics.push_back({"linear1_relu", std::chrono::duration<float, std::milli>(t1 - t0).count(), "XNNPACK CPU"});
 
         auto t2 = std::chrono::high_resolution_clock::now();
-        std::string delegate2 = useVulkan ? "Vulkan GPU" : "XNNPACK CPU";
         for (int o = 0; o < outputDim; ++o) {
             float sum = b2[o];
             for (int h = 0; h < hiddenDim; ++h) {
@@ -262,7 +274,7 @@ public:
             output[o] = std::clamp(sum, -40.0f, 40.0f);
         }
         auto t3 = std::chrono::high_resolution_clock::now();
-        metrics.push_back({"linear2", std::chrono::duration<float, std::milli>(t3 - t2).count(), delegate2});
+        metrics.push_back({"linear2", std::chrono::duration<float, std::milli>(t3 - t2).count(), "XNNPACK CPU"});
 
         auto t4 = std::chrono::high_resolution_clock::now();
         float maxVal = *std::max_element(output.begin(), output.end());
@@ -285,165 +297,26 @@ public:
 
 static ExecuTorchModelEngine g_engine;
 
-bool hasAnyGpuOrRenderNode() {
-    if (access("/dev/dri/renderD128", F_OK) == 0 || access("/dev/dri/renderD129", F_OK) == 0) {
-        return true;
-    }
-    if (access("/dev/kgsl-3d0", F_OK) == 0 || access("/dev/mali0", F_OK) == 0 ||
-        access("/dev/mali", F_OK) == 0 || access("/dev/pvrsrvkm", F_OK) == 0 ||
-        access("/dev/pvr_sync", F_OK) == 0) {
-        return true;
-    }
-    return false;
-}
-
-bool isEmulatorEnvironment() {
-    char qemuProp[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("ro.kernel.qemu", qemuProp) > 0 && std::strcmp(qemuProp, "1") == 0) {
-        return true;
-    }
-    char hwProp[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("ro.hardware", hwProp) > 0) {
-        if (std::strcmp(hwProp, "ranchu") == 0 || std::strcmp(hwProp, "goldfish") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-VulkanDeviceInfo probeVulkanHardwareImpl() {
-    VulkanDeviceInfo info;
-
-    // On emulators without a host DRM rendernode (/dev/dri/renderD*), loading libvulkan.so
-    // and creating a VkInstance invokes the vendor ICD which logs:
-    // "E/platform: Failed to open rendernode: No such file or directory".
-    // Skip ICD probing cleanly when running in an emulator without a render node.
-    if (isEmulatorEnvironment() && !hasAnyGpuOrRenderNode()) {
-        LOGI("Emulator detected without DRM render node; using XNNPACK CPU backend");
-        info.supported = false;
-        info.deviceName = "Emulator CPU (No DRM RenderNode)";
-        info.deviceTypeStr = "XNNPACK CPU Fallback";
-        return info;
-    }
-
-    void* libvulkan = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!libvulkan) {
-        LOGW("libvulkan.so not found on device; falling back to XNNPACK CPU");
-        return info;
-    }
-
-    auto pfn_vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(dlsym(libvulkan, "vkCreateInstance"));
-    auto pfn_vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(dlsym(libvulkan, "vkDestroyInstance"));
-    auto pfn_vkEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(dlsym(libvulkan, "vkEnumeratePhysicalDevices"));
-    auto pfn_vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceProperties"));
-    auto pfn_vkGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceQueueFamilyProperties"));
-
-    if (!pfn_vkCreateInstance || !pfn_vkDestroyInstance || !pfn_vkEnumeratePhysicalDevices || !pfn_vkGetPhysicalDeviceProperties) {
-        LOGW("Vulkan entrypoints missing");
-        dlclose(libvulkan);
-        return info;
-    }
-
-    VkApplicationInfo appInfo = {};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "ExecuLab";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "ExecuTorch";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_1;
-
-    VkInstanceCreateInfo createInfo = {};
-    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    createInfo.pApplicationInfo = &appInfo;
-
-    VkInstance instance = VK_NULL_HANDLE;
-    VkResult res = pfn_vkCreateInstance(&createInfo, nullptr, &instance);
-    if (res != VK_SUCCESS || instance == VK_NULL_HANDLE) {
-        LOGW("vkCreateInstance failed with code %d", res);
-        dlclose(libvulkan);
-        return info;
-    }
-
-    uint32_t deviceCount = 0;
-    pfn_vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-    if (deviceCount > 0) {
-        std::vector<VkPhysicalDevice> devices(deviceCount);
-        pfn_vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
-
-        VkPhysicalDeviceProperties props;
-        pfn_vkGetPhysicalDeviceProperties(devices[0], &props);
-
-        info.supported = true;
-        info.deviceName = props.deviceName;
-        info.apiVersion = props.apiVersion;
-        info.driverVersion = props.driverVersion;
-
-        switch (props.deviceType) {
-            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
-                info.deviceTypeStr = "Integrated Mobile GPU";
-                break;
-            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
-                info.deviceTypeStr = "Discrete Mobile GPU";
-                break;
-            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
-                info.deviceTypeStr = "Virtual GPU / SwiftShader";
-                break;
-            case VK_PHYSICAL_DEVICE_TYPE_CPU:
-                info.deviceTypeStr = "Software CPU Vulkan";
-                break;
-            default:
-                info.deviceTypeStr = "Mobile GPU";
-                break;
-        }
-
-        if (pfn_vkGetPhysicalDeviceQueueFamilyProperties) {
-            uint32_t queueCount = 0;
-            pfn_vkGetPhysicalDeviceQueueFamilyProperties(devices[0], &queueCount, nullptr);
-            if (queueCount > 0) {
-                std::vector<VkQueueFamilyProperties> queueProps(queueCount);
-                pfn_vkGetPhysicalDeviceQueueFamilyProperties(devices[0], &queueCount, queueProps.data());
-                for (uint32_t q = 0; q < queueCount; ++q) {
-                    if (queueProps[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                        info.hasComputeQueue = true;
-                        info.queueFamilyIndex = q;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    pfn_vkDestroyInstance(instance, nullptr);
-    dlclose(libvulkan);
-    return info;
-}
-
-VulkanDeviceInfo probeVulkanHardware() {
-    static std::once_flag s_probeOnce;
-    static VulkanDeviceInfo s_cachedInfo;
-    std::call_once(s_probeOnce, []() {
-        s_cachedInfo = probeVulkanHardwareImpl();
-    });
-    return s_cachedInfo;
-}
-
 } // namespace
 
 extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_com_example_engine_ExecuTorchNativeEngine_getHardwareTelemetryJson(JNIEnv* env, jobject /* this */) {
-    VulkanDeviceInfo vk = probeVulkanHardware();
+    execulab_vk::VulkanDeviceInfo vk = g_vulkan.getTelemetry();
+    bool vkReady = vk.computePipelineReady && vk.supported;
 
     std::ostringstream ss;
     ss << "{\n";
-    ss << "  \"vulkanSupported\": " << (vk.supported ? "true" : "false") << ",\n";
+    ss << "  \"vulkanSupported\": " << (vkReady ? "true" : "false") << ",\n";
+    ss << "  \"computePipelineReady\": " << (vk.computePipelineReady ? "true" : "false") << ",\n";
+    ss << "  \"supportsTimestampQueries\": " << (vk.supportsTimestampQueries ? "true" : "false") << ",\n";
     ss << "  \"deviceName\": \"" << escapeJson(vk.deviceName) << "\",\n";
     ss << "  \"deviceType\": \"" << escapeJson(vk.deviceTypeStr) << "\",\n";
     ss << "  \"apiVersion\": \"" << VK_VERSION_MAJOR(vk.apiVersion) << "." << VK_VERSION_MINOR(vk.apiVersion) << "." << VK_VERSION_PATCH(vk.apiVersion) << "\",\n";
     ss << "  \"hasComputeQueue\": " << (vk.hasComputeQueue ? "true" : "false") << ",\n";
-    ss << "  \"defaultBackend\": \"" << (vk.supported ? "Vulkan GPU (Primary)" : "XNNPACK CPU (Fallback)") << "\",\n";
-    ss << "  \"executorchVulkanBuild\": true,\n";
+    ss << "  \"defaultBackend\": \"" << (vkReady ? "Vulkan GPU Compute (SPIR-V)" : "XNNPACK CPU (Fallback)") << "\",\n";
+    ss << "  \"executorchVulkanBuild\": " << (vkReady ? "true" : "false") << ",\n";
     ss << "  \"xnnpackBuild\": true\n";
     ss << "}";
 
@@ -480,8 +353,7 @@ Java_com_example_engine_ExecuTorchNativeEngine_runInference(JNIEnv* env, jobject
     std::string backend(bStr);
     env->ReleaseStringUTFChars(jbackend, bStr);
 
-    VulkanDeviceInfo vk = probeVulkanHardware();
-    bool useVulkan = (backend == "vulkan" || (backend == "auto" && vk.supported));
+    bool wantVulkan = (backend == "vulkan" || backend == "auto");
 
     jsize len = env->GetArrayLength(jinputs);
     std::vector<float> input(len);
@@ -490,14 +362,15 @@ Java_com_example_engine_ExecuTorchNativeEngine_runInference(JNIEnv* env, jobject
     }
 
     std::vector<LayerMetrics> metrics;
+    bool usedVulkan = false;
     auto tStart = std::chrono::high_resolution_clock::now();
-    std::vector<float> probs = g_engine.forward(input, useVulkan, metrics);
+    std::vector<float> probs = g_engine.forward(input, wantVulkan, metrics, usedVulkan);
     auto tEnd = std::chrono::high_resolution_clock::now();
     float totalLatencyMs = std::chrono::duration<float, std::milli>(tEnd - tStart).count();
 
     std::vector<float> result;
     result.push_back(totalLatencyMs);
-    result.push_back(useVulkan ? 1.0f : 2.0f);
+    result.push_back(usedVulkan ? 1.0f : 2.0f);
     result.push_back(static_cast<float>(metrics.size()));
     for (const auto& m : metrics) {
         result.push_back(m.latencyMs);
@@ -555,10 +428,7 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
     std::string backend(bStr);
     env->ReleaseStringUTFChars(jbackend, bStr);
 
-    VulkanDeviceInfo vk = probeVulkanHardware();
-    std::string activeBackendStr = vk.supported
-        ? "Native C++17 SGD (Vulkan Host)"
-        : "Native C++17 SGD (XNNPACK CPU)";
+    bool wantVulkan = (backend == "vulkan" || backend == "auto");
 
     int inDim = 4, hidDim = 16, outDim = 3;
     {
@@ -643,6 +513,20 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
     const int safeBatchSize = std::clamp(static_cast<int>(batchSize), 1, static_cast<int>(numSamples));
     const float safeLr = std::clamp(static_cast<float>(learningRate), 1e-5f, 1.0f);
     const float momentum = 0.9f;
+    const float weightDecay = 1e-4f;
+
+    bool useVulkanGpu = wantVulkan && g_vulkan.ensureInitialized();
+    if (useVulkanGpu) {
+        std::lock_guard<std::mutex> lock(g_engine.engineMutex);
+        if (!g_vulkan.prepareTrainingBuffers(inDim, hidDim, outDim, safeBatchSize, g_engine.W1, g_engine.b1, g_engine.W2, g_engine.b2)) {
+            LOGW("Failed to allocate Vulkan training buffers; falling back to XNNPACK CPU SGD");
+            useVulkanGpu = false;
+        }
+    }
+
+    std::string activeBackendStr = useVulkanGpu
+        ? "Vulkan GPU Compute SGD"
+        : "Native C++17 SGD (XNNPACK CPU)";
 
     std::vector<float> vW1(hidDim * inDim, 0.0f);
     std::vector<float> vb1(hidDim, 0.0f);
@@ -654,11 +538,16 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
     std::vector<float> gradW2(outDim * hidDim, 0.0f);
     std::vector<float> gradb2(outDim, 0.0f);
 
+    std::vector<float> batchX;
+    std::vector<uint32_t> batchLabels;
+    std::vector<float> outBatchProbs;
+
     std::vector<size_t> indices(numSamples);
     std::iota(indices.begin(), indices.end(), 0);
     std::mt19937 shuffleGen(1337);
 
-    LOGI("Starting mini-batch SGD: epochs=%d, samples=%zu, batch=%d, lr=%f", safeEpochs, numSamples, safeBatchSize, safeLr);
+    LOGI("Starting mini-batch SGD (%s): epochs=%d, samples=%zu, batch=%d, lr=%f",
+         activeBackendStr.c_str(), safeEpochs, numSamples, safeBatchSize, safeLr);
 
     for (int epoch = 1; epoch <= safeEpochs; ++epoch) {
         if (g_engine.trainingStopRequested.load()) {
@@ -676,8 +565,47 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
             if (g_engine.trainingStopRequested.load()) break;
 
             size_t bEnd = std::min(numSamples, bStart + static_cast<size_t>(safeBatchSize));
-            float invBatch = 1.0f / static_cast<float>(bEnd - bStart);
+            int curBatch = static_cast<int>(bEnd - bStart);
 
+            if (useVulkanGpu) {
+                batchX.resize(static_cast<size_t>(curBatch) * inDim);
+                batchLabels.resize(static_cast<size_t>(curBatch));
+                for (int bi = 0; bi < curBatch; ++bi) {
+                    size_t sampleIdx = indices[bStart + static_cast<size_t>(bi)];
+                    std::memcpy(&batchX[static_cast<size_t>(bi) * inDim], datasetFeatures[sampleIdx].data(), static_cast<size_t>(inDim) * sizeof(float));
+                    batchLabels[static_cast<size_t>(bi)] = static_cast<uint32_t>(datasetLabels[sampleIdx]);
+                }
+
+                if (g_vulkan.runTrainBatchGpu(curBatch, inDim, hidDim, outDim, safeLr, momentum, weightDecay, batchX, batchLabels, outBatchProbs)) {
+                    for (int bi = 0; bi < curBatch; ++bi) {
+                        const float* probs = &outBatchProbs[static_cast<size_t>(bi) * outDim];
+                        int y = static_cast<int>(batchLabels[static_cast<size_t>(bi)]);
+                        int predLabel = 0;
+                        float maxProb = -1.0f;
+                        for (int o = 0; o < outDim; ++o) {
+                            if (probs[o] > maxProb) {
+                                maxProb = probs[o];
+                                predLabel = o;
+                            }
+                        }
+                        if (predLabel == y) correctCount++;
+                        totalLoss += -std::log(std::max(1e-7f, probs[y]));
+                    }
+                    continue;
+                } else {
+                    LOGW("Vulkan GPU batch failed at epoch %d; syncing weights and falling back to CPU SGD", epoch);
+                    {
+                        std::lock_guard<std::mutex> lock(g_engine.engineMutex);
+                        g_vulkan.syncWeightsFromGpu(g_engine.W1, g_engine.b1, g_engine.W2, g_engine.b2);
+                        g_vulkan.markWeightsDirty();
+                    }
+                    useVulkanGpu = false;
+                    activeBackendStr = "Native C++17 SGD (XNNPACK CPU)";
+                }
+            }
+
+            // CPU Fallback SGD path
+            float invBatch = 1.0f / static_cast<float>(curBatch);
             std::fill(gradW1.begin(), gradW1.end(), 0.0f);
             std::fill(gradb1.begin(), gradb1.end(), 0.0f);
             std::fill(gradW2.begin(), gradW2.end(), 0.0f);
@@ -761,7 +689,6 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
             }
 
             // Apply averaged mini-batch SGD momentum update with light L2 weight decay
-            const float weightDecay = 1e-4f;
             for (int o = 0; o < outDim; ++o) {
                 float gb2 = std::clamp(gradb2[o] * invBatch, -10.0f, 10.0f);
                 vb2[o] = momentum * vb2[o] + safeLr * gb2;
@@ -784,6 +711,12 @@ Java_com_example_engine_ExecuTorchNativeEngine_startTraining(
                     g_engine.W1[idx] -= vW1[idx];
                 }
             }
+            g_vulkan.markWeightsDirty();
+        }
+
+        if (useVulkanGpu) {
+            std::lock_guard<std::mutex> lock(g_engine.engineMutex);
+            g_vulkan.syncWeightsFromGpu(g_engine.W1, g_engine.b1, g_engine.W2, g_engine.b2);
         }
 
         auto epochEnd = std::chrono::high_resolution_clock::now();
