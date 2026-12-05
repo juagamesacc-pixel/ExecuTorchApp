@@ -427,7 +427,7 @@ object ModalityDatasetCodec {
         val samples = if (maxSamples > 0) allSamples.take(maxSamples) else allSamples
         if (samples.isEmpty()) return null
 
-        val safeDim = targetDim.coerceIn(1, 512)
+        val safeDim = targetDim.coerceIn(1, 65536)
         destCsv.parentFile?.let { if (!it.exists()) it.mkdirs() }
 
         var writtenCount = 0
@@ -441,7 +441,8 @@ object ModalityDatasetCodec {
                         file = sample.file,
                         targetDim = safeDim,
                         scale = config.imageScale,
-                        colorMode = config.imageColorMode
+                        colorMode = config.imageColorMode,
+                        inputShape = config.inputShape
                     )
                 } else {
                     extractAudioFeaturesFromFile(
@@ -520,11 +521,12 @@ object ModalityDatasetCodec {
         file: File,
         targetDim: Int,
         scale: Float = 1.0f,
-        colorMode: String = "luma_quads"
+        colorMode: String = "luma_quads",
+        inputShape: List<Int> = emptyList()
     ): FloatArray? {
-        val bmp = decodeBoundedBitmapFromFile(file, maxEdgePx = 192) ?: return null
+        val bmp = decodeBoundedBitmapFromFile(file, maxEdgePx = 256) ?: return null
         return try {
-            extractBitmapFeatures(bmp, targetDim, scale, colorMode)
+            extractBitmapFeatures(bmp, targetDim, scale, colorMode, inputShape)
         } finally {
             bmp.recycle()
         }
@@ -534,8 +536,23 @@ object ModalityDatasetCodec {
         bitmap: Bitmap,
         targetDim: Int = 4,
         scale: Float = 1.0f,
-        colorMode: String = "luma_quads"
+        colorMode: String = "luma_quads",
+        inputShape: List<Int> = emptyList()
     ): FloatArray {
+        val spatialDims = resolveSpatialLayout(inputShape, targetDim, colorMode)
+        if (spatialDims != null) {
+            val (channels, height, width, isNchw) = spatialDims
+            return extractSpatialTensorFromBitmap(
+                bitmap = bitmap,
+                channels = channels,
+                height = height,
+                width = width,
+                isNchw = isNchw,
+                scale = scale,
+                colorMode = colorMode
+            )
+        }
+
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
         val stepX = maxOf(1, w / 32)
@@ -610,12 +627,26 @@ object ModalityDatasetCodec {
             )
         }
 
-        val safeTarget = targetDim.coerceIn(1, 512)
+        val safeTarget = targetDim.coerceIn(1, 262144)
         if (safeTarget <= base.size) {
             return base.copyOf(safeTarget)
         }
 
-        // For larger input dimensions, enrich with the 4x4 spatial luma patch grid + RGB stats
+        // For larger input dimensions without explicit spatial tensor dims, populate high-res grayscale spatial patches
+        if (safeTarget >= 49) {
+            val side = sqrt(safeTarget.toDouble()).toInt().coerceIn(7, 128)
+            val grid = extractSpatialTensorFromBitmap(
+                bitmap = bitmap,
+                channels = 1,
+                height = side,
+                width = side,
+                isNchw = true,
+                scale = scale,
+                colorMode = colorMode
+            )
+            return FloatArray(safeTarget) { idx -> grid[idx % grid.size] }
+        }
+
         val extended = FloatArray(safeTarget)
         for (i in base.indices) {
             if (i < safeTarget) extended[i] = base[i]
@@ -633,6 +664,105 @@ object ModalityDatasetCodec {
             extended[i] = extraPool[(i - base.size) % extraPool.size]
         }
         return extended
+    }
+
+    private data class SpatialLayout(val channels: Int, val height: Int, val width: Int, val isNchw: Boolean)
+
+    private fun resolveSpatialLayout(
+        inputShape: List<Int>,
+        targetDim: Int,
+        colorMode: String
+    ): SpatialLayout? {
+        if (inputShape.size == 4) {
+            val d1 = inputShape[1]
+            val d2 = inputShape[2]
+            val d3 = inputShape[3]
+            return when {
+                d1 in 1..4 && d2 > 1 && d3 > 1 -> SpatialLayout(d1, d2, d3, isNchw = true)
+                d3 in 1..4 && d1 > 1 && d2 > 1 -> SpatialLayout(d3, d1, d2, isNchw = false)
+                else -> null
+            }
+        }
+        if (inputShape.size == 3) {
+            val d0 = inputShape[0]
+            val d1 = inputShape[1]
+            val d2 = inputShape[2]
+            return when {
+                d0 in 1..4 && d1 > 1 && d2 > 1 -> SpatialLayout(d0, d1, d2, isNchw = true)
+                d2 in 1..4 && d0 > 1 && d1 > 1 -> SpatialLayout(d2, d0, d1, isNchw = false)
+                else -> null
+            }
+        }
+        if (colorMode == "tensor_rgb" && targetDim >= 12 && targetDim % 3 == 0) {
+            val perChannel = targetDim / 3
+            val side = sqrt(perChannel.toDouble()).toInt()
+            if (side * side == perChannel && side >= 2) {
+                return SpatialLayout(3, side, side, isNchw = true)
+            }
+        }
+        if (colorMode == "tensor_gray" && targetDim >= 4) {
+            val side = sqrt(targetDim.toDouble()).toInt()
+            if (side * side == targetDim && side >= 2) {
+                return SpatialLayout(1, side, side, isNchw = true)
+            }
+        }
+        return null
+    }
+
+    private fun extractSpatialTensorFromBitmap(
+        bitmap: Bitmap,
+        channels: Int,
+        height: Int,
+        width: Int,
+        isNchw: Boolean,
+        scale: Float,
+        colorMode: String
+    ): FloatArray {
+        val h = height.coerceIn(1, 512)
+        val w = width.coerceIn(1, 512)
+        val c = channels.coerceIn(1, 4)
+        val scaled = if (bitmap.width != w || bitmap.height != h) {
+            Bitmap.createScaledBitmap(bitmap, w, h, true)
+        } else {
+            bitmap
+        }
+        return try {
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            val out = FloatArray(c * h * w)
+            val signed = colorMode == "tensor_signed"
+            val planeSize = h * w
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val idx = y * w + x
+                    val px = pixels[idx]
+                    val r = ((px shr 16) and 0xFF) / 255.0f
+                    val g = ((px shr 8) and 0xFF) / 255.0f
+                    val b = (px and 0xFF) / 255.0f
+                    val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                    for (ch in 0 until c) {
+                        val rawCh = when {
+                            c == 1 -> luma
+                            ch == 0 -> r
+                            ch == 1 -> g
+                            ch == 2 -> b
+                            else -> ((px ushr 24) and 0xFF) / 255.0f
+                        }
+                        val valNorm = if (signed) ((rawCh * 2f) - 1f) * scale else rawCh * scale
+                        if (isNchw) {
+                            out[ch * planeSize + idx] = valNorm
+                        } else {
+                            out[idx * c + ch] = valNorm
+                        }
+                    }
+                }
+            }
+            out
+        } finally {
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
     }
 
     fun extractAudioFeaturesFromFile(
@@ -905,7 +1035,7 @@ object ModalityDatasetCodec {
         gain: Float = 1.0f
     ): FloatArray {
         val base4 = computeAudioBands(samples, count, gain)
-        val safeTarget = targetDim.coerceIn(1, 512)
+        val safeTarget = targetDim.coerceIn(1, 65536)
         if (safeTarget <= 4) {
             return base4.copyOf(safeTarget)
         }

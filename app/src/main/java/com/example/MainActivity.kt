@@ -656,6 +656,12 @@ private fun StudioTabContent(
                         onStopTextGeneration = { viewModel.stopTextGeneration() },
                         onUpdateManualInput = { idx, v -> viewModel.updateManualInput(idx, v) },
                         onRunManualInference = { viewModel.runManualInference() },
+                        onSetManualInputsBulk = { values -> viewModel.setManualInputsBulk(values) },
+                        onFillManualInputs = { constVal, rand -> viewModel.fillManualInputs(constVal, rand) },
+                        onApplyModelSpec = { shape, dtype, outDim, method, softmax, labels ->
+                            viewModel.applyModelSpec(shape, dtype, outDim, method, softmax, labels)
+                        },
+                        onAutoDetectVocab = { tokenListMode -> viewModel.autoDetectVocabFromDataset(tokenListMode) },
                         onSelectInferenceBatchDataset = { viewModel.selectInferenceBatchDataset(it) },
                         onRunModalityBatchInference = { viewModel.runModalityBatchInference(it) },
                         onImportMediaUris = { uris, dsName, cls, isImg, target ->

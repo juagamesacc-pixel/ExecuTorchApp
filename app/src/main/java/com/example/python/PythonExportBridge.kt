@@ -294,9 +294,9 @@ class PythonExportBridge(
         onLog: ((String) -> Unit)? = null
     ): WorkspaceFile? {
         val cleanModelName = if (modelName.endsWith(".pte", ignoreCase = true)) modelName else "$modelName.pte"
-        val inD = inputDim.coerceIn(1, 512)
-        val hidD = hiddenDim.coerceIn(2, 512)
-        val outD = outputDim.coerceIn(2, 256)
+        val inD = inputDim.coerceIn(1, 16384)
+        val hidD = hiddenDim.coerceIn(2, 4096)
+        val outD = outputDim.coerceIn(2, 8192)
         return try {
             val destFile = File(workspaceManager.getFolderDir(project, WorkspaceFolder.MODELS), cleanModelName)
             val r = Random(42)

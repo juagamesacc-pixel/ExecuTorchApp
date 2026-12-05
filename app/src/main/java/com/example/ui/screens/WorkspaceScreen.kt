@@ -939,12 +939,20 @@ private fun BinaryPteInspectorCard(
                     BinaryKpiChip("FORMAT", formatLabel, CyanVulkan)
                     BinaryKpiChip("SIZE", "${file.sizeBytes} B", TextPrimary)
                     if (file.isModelContainer) {
+                        val topologyText = when {
+                            meta == null -> "Inspecting..."
+                            meta.hasKnownDims && meta.hiddenDim > 0 ->
+                                "${meta.inputShape.joinToString("×", "[", "]")}→${meta.hiddenDim}→[${meta.outputDim}]"
+                            meta.hasKnownDims ->
+                                "${meta.inputShape.joinToString("×", "[", "]")}→[${meta.outputDim}]"
+                            else -> "Configurable Tensor"
+                        }
                         BinaryKpiChip(
                             "TOPOLOGY",
-                            if (meta != null) "[1,${meta.inputDim}]→${meta.hiddenDim}→[${meta.outputDim}]" else "Inspecting...",
+                            topologyText,
                             EmeraldValid
                         )
-                        BinaryKpiChip("PARAMS", "${meta?.totalParameters ?: 0} f32", TextPrimary)
+                        BinaryKpiChip("PARAMS", if ((meta?.totalParameters ?: 0) > 0) "${meta?.totalParameters} f32" else "AOT Graph", TextPrimary)
                         BinaryKpiChip(
                             "SGD",
                             if (meta?.isTrainable == true) "Trainable (GPU/CPU)" else "AOT Inference",

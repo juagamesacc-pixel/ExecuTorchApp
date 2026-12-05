@@ -42,7 +42,7 @@ object DatasetTrainingRunner {
         meta: ModelMetadata?,
         maxSamples: Int = 0
     ): Pair<File?, List<String>> {
-        val expectedInDim = (meta?.inputDim ?: config.inputDim).coerceIn(1, 512)
+        val expectedInDim = config.totalInputElements(meta).coerceIn(1, 65536)
         val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
 
         return when {
@@ -98,7 +98,8 @@ object DatasetTrainingRunner {
         preferredBackend: String,
         maxEvalSamples: Int = config.maxEvalSamples
     ): ValidationSummary? {
-        val expectedInDim = (meta?.inputDim ?: config.inputDim).coerceIn(1, 512)
+        val expectedInDim = config.totalInputElements(meta).coerceIn(1, 65536)
+        val shapeArg = config.effectiveInputShape(meta).map { it.toLong() }.toLongArray()
         val (resolvedFile, _) = resolveModalityDatasetCsv(
             context = context,
             project = project,
@@ -126,7 +127,14 @@ object DatasetTrainingRunner {
                 val features = tokens.take(expectedInDim).mapNotNull { it.trim().toFloatOrNull() }.toFloatArray()
                 val targetClass = tokens[expectedInDim].trim().toIntOrNull() ?: 0
                 if (features.size == expectedInDim) {
-                    val output = ExecuTorchNativeEngine.executeInference(features, preferredBackend)
+                    val output = ExecuTorchNativeEngine.executeInference(
+                        inputData = features,
+                        backend = preferredBackend,
+                        inputShape = shapeArg,
+                        inputDtype = config.inputDtype,
+                        methodName = config.inputMethodName,
+                        applySoftmax = config.applySoftmax
+                    )
                     totalLatency += output.latencyMs
                     val pred = output.probabilities.indices.maxByOrNull { output.probabilities[it] } ?: 0
                     if (pred == targetClass) correct++

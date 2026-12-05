@@ -39,8 +39,14 @@ data class PipelineConfig(
     val inputDim: Int = 16,
     val hiddenDim: Int = 32,
     val outputDim: Int = 4,
+    val inputShape: List<Int> = emptyList(),
+    val inputDtype: TensorDtype = TensorDtype.FLOAT32,
+    val inputMethodName: String = "forward",
+    val applySoftmax: Boolean = true,
     val targetBackend: String = "auto",
     val vocab: String = "",
+    val vocabTokens: List<String> = emptyList(),
+    val sequenceEncoding: String = "auto",
     val contextChars: Int = 4,
     val classLabels: List<String> = emptyList(),
     val featureNames: List<String> = emptyList(),
@@ -70,16 +76,48 @@ data class PipelineConfig(
     val remoteHost: String = "http://10.0.2.2:8000"
 ) {
     val effectiveVocab: String
-        get() = vocab.ifEmpty { CharSequenceCodec.DEFAULT_VOCAB }
+        get() = CharSequenceCodec.resolveVocab(vocab)
+
+    fun tokenizerSpec(): SequenceTokenizerSpec {
+        return CharSequenceCodec.buildSpec(
+            customVocab = vocab,
+            vocabTokens = vocabTokens,
+            encodingMode = SequenceEncodingMode.fromKey(sequenceEncoding)
+        )
+    }
+
+    fun effectiveInputShape(meta: ModelMetadata?): List<Int> {
+        if (inputShape.isNotEmpty()) return inputShape
+        if (meta != null && meta.hasKnownDims) {
+            if (meta.inputShape.isNotEmpty()) return meta.inputShape
+            if (meta.inputDim > 0) return listOf(1, meta.inputDim)
+        }
+        return listOf(1, inputDim.coerceAtLeast(1))
+    }
+
+    fun totalInputElements(meta: ModelMetadata?): Int {
+        val shape = effectiveInputShape(meta)
+        return shape.fold(1L) { acc, dim -> acc * dim.coerceAtLeast(1).toLong() }
+            .coerceIn(1L, 1_048_576L)
+            .toInt()
+    }
+
+    fun effectiveOutputDim(meta: ModelMetadata?): Int {
+        if (meta != null && meta.hasKnownDims && meta.outputDim > 0) return meta.outputDim
+        return outputDim.coerceAtLeast(1)
+    }
+
+    fun effectiveInputShapeLabel(meta: ModelMetadata?): String {
+        return effectiveInputShape(meta).joinToString("×", "[", "]")
+    }
 
     fun isGenerativeCapable(meta: ModelMetadata?): Boolean {
-        if (taskType == ModelTaskType.TEXT_GENERATION) {
-            return meta == null || CharSequenceCodec.isGenerativeCharModel(meta, effectiveVocab)
-        }
-        if (vocab.isNotEmpty() && meta != null) {
-            return CharSequenceCodec.isGenerativeCharModel(meta, vocab)
-        }
-        return false
+        return CharSequenceCodec.isGenerativeModel(
+            meta = meta,
+            spec = tokenizerSpec(),
+            taskType = taskType,
+            inputDtype = inputDtype
+        )
     }
 
     fun availableModes(meta: ModelMetadata?): List<InferenceInputMode> {
@@ -150,10 +188,27 @@ data class PipelineConfig(
         modelObj.put("input_dim", inputDim)
         modelObj.put("hidden_dim", hiddenDim)
         modelObj.put("output_dim", outputDim)
+        if (inputShape.isNotEmpty()) {
+            modelObj.put("input_shape", JSONArray(inputShape))
+        } else {
+            modelObj.remove("input_shape")
+        }
+        modelObj.put("input_dtype", inputDtype.key)
+        modelObj.put("method_name", inputMethodName.ifBlank { "forward" })
         modelObj.put("target_backend", targetBackend)
-        if (taskType == ModelTaskType.TEXT_GENERATION) {
+        if (taskType == ModelTaskType.TEXT_GENERATION || vocab.isNotEmpty() || vocabTokens.isNotEmpty() || sequenceEncoding != "auto") {
             modelObj.put("context_chars", contextChars)
-            if (vocab.isNotEmpty()) modelObj.put("vocab", vocab)
+            modelObj.put("sequence_encoding", sequenceEncoding)
+            if (vocab.isNotEmpty()) {
+                modelObj.put("vocab", CharSequenceCodec.escapeVocabForDisplay(vocab))
+            } else {
+                modelObj.remove("vocab")
+            }
+            if (vocabTokens.isNotEmpty()) {
+                modelObj.put("vocab_tokens", JSONArray(vocabTokens.map { CharSequenceCodec.escapeVocabForDisplay(it) }))
+            } else {
+                modelObj.remove("vocab_tokens")
+            }
         }
         if (classLabels.isNotEmpty()) {
             modelObj.put("class_labels", JSONArray(classLabels))
@@ -183,6 +238,7 @@ data class PipelineConfig(
 
         val infObj = root.optJSONObject("inference") ?: JSONObject()
         defaultInferenceMode?.let { infObj.put("default_mode", it.name.lowercase(Locale.US)) }
+        infObj.put("apply_softmax", applySoftmax)
         infObj.put("top_k", topK)
         infObj.put("confidence_threshold", confidenceThreshold.toDouble())
         when (taskType) {
@@ -224,12 +280,21 @@ data class PipelineConfig(
         sb.appendLine("  input_dim: $inputDim")
         sb.appendLine("  hidden_dim: $hiddenDim")
         sb.appendLine("  output_dim: $outputDim")
+        if (inputShape.isNotEmpty()) {
+            sb.appendLine("  input_shape: [${inputShape.joinToString(", ")}]")
+        }
+        sb.appendLine("  input_dtype: ${inputDtype.key}")
+        sb.appendLine("  method_name: ${inputMethodName.ifBlank { "forward" }}")
         sb.appendLine("  target_backend: $targetBackend")
-        if (taskType == ModelTaskType.TEXT_GENERATION) {
+        if (taskType == ModelTaskType.TEXT_GENERATION || vocab.isNotEmpty() || vocabTokens.isNotEmpty() || sequenceEncoding != "auto") {
             sb.appendLine("  context_chars: $contextChars")
+            sb.appendLine("  sequence_encoding: $sequenceEncoding")
             if (vocab.isNotEmpty()) {
-                val escapedVocab = vocab.replace("\n", "\\n")
+                val escapedVocab = CharSequenceCodec.escapeVocabForDisplay(vocab)
                 sb.appendLine("  vocab: \"$escapedVocab\"")
+            }
+            if (vocabTokens.isNotEmpty()) {
+                sb.appendLine("  vocab_tokens: [${vocabTokens.joinToString(", ") { "\"${CharSequenceCodec.escapeVocabForDisplay(it).replace("\"", "\\\"")}\"" }}]")
             }
         }
         if (classLabels.isNotEmpty()) {
@@ -252,6 +317,7 @@ data class PipelineConfig(
         if (!valDatasetName.isNullOrBlank()) sb.appendLine("  dataset: $valDatasetName")
         sb.appendLine("inference:")
         defaultInferenceMode?.let { sb.appendLine("  default_mode: ${it.name.lowercase(Locale.US)}") }
+        sb.appendLine("  apply_softmax: $applySoftmax")
         sb.appendLine("  top_k: $topK")
         sb.appendLine("  confidence_threshold: $confidenceThreshold")
         when (taskType) {
@@ -281,6 +347,19 @@ data class PipelineConfig(
     }
 
     companion object {
+        fun parseShapeSpec(raw: Any?): List<Int> {
+            return when (raw) {
+                is JSONArray -> (0 until raw.length())
+                    .mapNotNull { i -> raw.optInt(i, -1).takeIf { it > 0 } }
+                is String -> raw.trim()
+                    .removePrefix("[")
+                    .removeSuffix("]")
+                    .split(",", "x", "×", " ")
+                    .mapNotNull { it.trim().toIntOrNull()?.takeIf { d -> d > 0 } }
+                else -> emptyList()
+            }
+        }
+
         fun fromConfigFile(file: File, modelMeta: ModelMetadata? = null): PipelineConfig {
             val raw = try {
                 if (file.exists() && file.isFile) file.readText() else ""
@@ -312,17 +391,53 @@ data class PipelineConfig(
                 ?: root.optString("architecture", "").takeIf { it.isNotBlank() }
                 ?: if (modelMeta != null) "ExecuTorchGraph" else "MLP"
 
-            val inDim = (modelObj?.optInt("input_dim", modelMeta?.inputDim ?: 16)
-                ?: modelMeta?.inputDim ?: 16).coerceIn(1, 512)
-            val hidDim = (modelObj?.optInt("hidden_dim", modelMeta?.hiddenDim ?: 32)
-                ?: modelMeta?.hiddenDim ?: 32).coerceIn(2, 512)
-            val outDim = (modelObj?.optInt("output_dim", modelMeta?.outputDim ?: 4)
-                ?: modelMeta?.outputDim ?: 4).coerceIn(2, 256)
+            val knownMeta = modelMeta?.takeIf { it.hasKnownDims }
+            val parsedShape = parseShapeSpec(modelObj?.opt("input_shape") ?: root.opt("input_shape"))
+                .ifEmpty { knownMeta?.inputShape.orEmpty() }
+            val shapeElems = if (parsedShape.isNotEmpty()) {
+                parsedShape.fold(1L) { acc, v -> acc * v.coerceAtLeast(1).toLong() }
+                    .coerceIn(1L, 1_048_576L).toInt()
+            } else null
 
-            val explicitVocab = modelObj?.optString("vocab", "")?.takeIf { it.isNotEmpty() }
+            val inDim = (modelObj?.optInt("input_dim", 0)?.takeIf { it > 0 }
+                ?: shapeElems
+                ?: knownMeta?.inputDim?.takeIf { it > 0 }
+                ?: 16).coerceIn(1, 1_048_576)
+            val hidDim = (modelObj?.optInt("hidden_dim", 0)?.takeIf { it > 0 }
+                ?: knownMeta?.hiddenDim?.takeIf { it > 0 }
+                ?: 32).coerceIn(1, 16384)
+            val outDim = (modelObj?.optInt("output_dim", 0)?.takeIf { it > 0 }
+                ?: knownMeta?.outputDim?.takeIf { it > 0 }
+                ?: 4).coerceIn(1, 65536)
+
+            val explicitDtypeRaw = modelObj?.optString("input_dtype", "")?.takeIf { it.isNotBlank() }
+                ?: modelObj?.optString("dtype", "")?.takeIf { it.isNotBlank() }
+                ?: root.optString("input_dtype", "").takeIf { it.isNotBlank() }
+            val parsedDtype = if (explicitDtypeRaw != null) {
+                TensorDtype.fromKey(explicitDtypeRaw)
+            } else {
+                knownMeta?.inputDtype ?: TensorDtype.FLOAT32
+            }
+
+            val methodName = (modelObj?.optString("method_name", "")?.takeIf { it.isNotBlank() }
+                ?: modelObj?.optString("entry_method", "")?.takeIf { it.isNotBlank() }
+                ?: knownMeta?.entryMethods?.firstOrNull()
+                ?: "forward").trim()
+
+            val explicitVocabRaw = modelObj?.optString("vocab", "")?.takeIf { it.isNotEmpty() }
                 ?: infObj?.optString("vocab", "")?.takeIf { it.isNotEmpty() }
                 ?: root.optString("vocab", "").takeIf { it.isNotEmpty() }
                 ?: ""
+            val explicitVocab = if (explicitVocabRaw.isNotEmpty()) {
+                CharSequenceCodec.unescapeVocabString(explicitVocabRaw)
+            } else ""
+
+            val vocabTokens = parseStringList(modelObj?.opt("vocab_tokens") ?: root.opt("vocab_tokens"))
+                .map { CharSequenceCodec.unescapeVocabString(it) }
+
+            val seqEncRaw = (modelObj?.optString("sequence_encoding", "")?.takeIf { it.isNotBlank() }
+                ?: infObj?.optString("sequence_encoding", "")?.takeIf { it.isNotBlank() }
+                ?: "auto").lowercase(Locale.US)
 
             val explicitTaskRaw = root.optString("task", "")
                 .ifBlank { root.optString("task_type", "") }
@@ -333,6 +448,7 @@ data class PipelineConfig(
             val inferredTask = ModelTaskType.fromKey(explicitTaskRaw) ?: run {
                 val lowerArch = arch.lowercase(Locale.US)
                 val hasTextKeys = explicitVocab.isNotEmpty() ||
+                    vocabTokens.isNotEmpty() ||
                     modelObj?.has("vocab_size") == true ||
                     modelObj?.has("context_chars") == true ||
                     infObj?.has("temperature") == true ||
@@ -342,15 +458,16 @@ data class PipelineConfig(
                     infObj?.has("color_mode") == true ||
                     modelObj?.has("image_size") == true ||
                     lowerArch.contains("vision") || lowerArch.contains("cnn") ||
-                    lowerArch.contains("image") || lowerArch.contains("mobilenet")
+                    lowerArch.contains("image") || lowerArch.contains("mobilenet") ||
+                    parsedShape.size == 4
                 val hasAudioKeys = infObj?.has("audio_gain") == true ||
                     infObj?.has("sample_rate_hz") == true ||
                     modelObj?.has("sample_rate") == true ||
                     lowerArch.contains("audio") || lowerArch.contains("speech") ||
                     lowerArch.contains("sound") || lowerArch.contains("wav")
-                val looksCharLm = (lowerArch.contains("char") || lowerArch.contains("lm") ||
-                    lowerArch.contains("gen") || lowerArch.contains("text")) &&
-                    (outDim == CharSequenceCodec.DEFAULT_VOCAB.length || hasTextKeys)
+                val looksCharLm = lowerArch.contains("char") || lowerArch.contains("lm") ||
+                    lowerArch.contains("gpt") || lowerArch.contains("llama") ||
+                    lowerArch.contains("transformer") || lowerArch.contains("text")
 
                 when {
                     hasTextKeys || looksCharLm -> ModelTaskType.TEXT_GENERATION
@@ -360,15 +477,12 @@ data class PipelineConfig(
                 }
             }
 
-            val effVocab = explicitVocab.ifEmpty {
-                if (inferredTask == ModelTaskType.TEXT_GENERATION) CharSequenceCodec.DEFAULT_VOCAB else ""
-            }
+            val effSpec = CharSequenceCodec.buildSpec(explicitVocab, vocabTokens, SequenceEncodingMode.fromKey(seqEncRaw))
             val ctxLen = (modelObj?.optInt("context_chars", 0)
                 ?: modelObj?.optInt("context_length", 0)
                 ?: 0).let { explicit ->
-                if (explicit > 0) explicit.coerceIn(1, 32)
-                else if (effVocab.isNotEmpty() && inDim >= effVocab.length) (inDim / effVocab.length).coerceIn(1, 16)
-                else 4
+                if (explicit > 0) explicit.coerceIn(1, 2048)
+                else CharSequenceCodec.contextLengthFor(modelMeta, effSpec, 4, parsedShape, parsedDtype)
             }
 
             val classLabels = parseStringList(modelObj?.opt("class_labels") ?: root.opt("class_labels"))
@@ -398,8 +512,14 @@ data class PipelineConfig(
                 inputDim = inDim,
                 hiddenDim = hidDim,
                 outputDim = outDim,
+                inputShape = parsedShape,
+                inputDtype = parsedDtype,
+                inputMethodName = methodName,
+                applySoftmax = infObj?.optBoolean("apply_softmax", outDim > 1) ?: (outDim > 1),
                 targetBackend = (modelObj?.optString("target_backend", "auto") ?: "auto").lowercase(Locale.US),
                 vocab = explicitVocab,
+                vocabTokens = vocabTokens,
+                sequenceEncoding = seqEncRaw,
                 contextChars = ctxLen,
                 classLabels = classLabels,
                 featureNames = featureNames,
@@ -417,10 +537,10 @@ data class PipelineConfig(
                 seedPrompt = infObj?.optString("seed_prompt", "") ?: "",
                 quickPrompts = quickPrompts,
                 temperature = (infObj?.optDouble("temperature", 0.25)?.toFloat() ?: 0.25f).coerceIn(0.0f, 2.0f),
-                maxTokens = (infObj?.optInt("max_tokens", infObj.optInt("max_chars", 72)) ?: 72).coerceIn(1, 512),
-                topK = (infObj?.optInt("top_k", 6) ?: 6).coerceIn(1, 32),
+                maxTokens = (infObj?.optInt("max_tokens", infObj.optInt("max_chars", 72)) ?: 72).coerceIn(1, 1024),
+                topK = (infObj?.optInt("top_k", 6) ?: 6).coerceIn(1, 256),
                 confidenceThreshold = (infObj?.optDouble("confidence_threshold", 0.50)?.toFloat() ?: 0.50f).coerceIn(0.0f, 1.0f),
-                imageScale = (infObj?.optDouble("image_scale", 1.0)?.toFloat() ?: 1.0f).coerceIn(0.1f, 20.0f),
+                imageScale = (infObj?.optDouble("image_scale", 1.0)?.toFloat() ?: 1.0f).coerceIn(0.1f, 255.0f),
                 imageColorMode = (infObj?.optString("color_mode", "luma_quads") ?: "luma_quads").lowercase(Locale.US),
                 cameraIntervalMs = (infObj?.optInt("sample_interval_ms", 260) ?: 260).coerceIn(80, 2000),
                 audioGain = (infObj?.optDouble("audio_gain", 1.0)?.toFloat() ?: 1.0f).coerceIn(0.2f, 10.0f),
@@ -439,7 +559,7 @@ data class PipelineConfig(
             return when (raw) {
                 is JSONArray -> buildList {
                     for (i in 0 until raw.length()) {
-                        val s = raw.optString(i, "").trim()
+                        val s = raw.optString(i, "")
                         if (s.isNotEmpty()) add(s)
                     }
                 }
@@ -483,7 +603,8 @@ data class PipelineConfig(
                     val inner = rawVal.substring(1, rawVal.length - 1)
                     val arr = JSONArray()
                     inner.split(",").map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }.forEach {
-                        arr.put(it)
+                        val asInt = it.toIntOrNull()
+                        if (asInt != null) arr.put(asInt) else arr.put(it)
                     }
                     target.put(key, arr)
                 } else {

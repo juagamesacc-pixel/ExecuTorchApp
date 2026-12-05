@@ -100,9 +100,9 @@ public:
     }
 
     void initWeightsUnlocked(int inD, int hidD, int outD) {
-        inputDim = std::clamp(inD, 1, 512);
-        hiddenDim = std::clamp(hidD, 2, 512);
-        outputDim = std::clamp(outD, 2, 256);
+        inputDim = std::clamp(inD, 1, 16384);
+        hiddenDim = std::clamp(hidD, 2, 4096);
+        outputDim = std::clamp(outD, 2, 8192);
 
         W1.assign(hiddenDim * inputDim, 0.0f);
         b1.assign(hiddenDim, 0.01f);
@@ -153,7 +153,7 @@ public:
             file.read(reinterpret_cast<char*>(&hidD), sizeof(int));
             file.read(reinterpret_cast<char*>(&outD), sizeof(int));
 
-            if (file.good() && inD >= 1 && inD <= 512 && hidD >= 2 && hidD <= 512 && outD >= 2 && outD <= 256) {
+            if (file.good() && inD >= 1 && inD <= 16384 && hidD >= 2 && hidD <= 4096 && outD >= 2 && outD <= 8192) {
                 inputDim = inD;
                 hiddenDim = hidD;
                 outputDim = outD;
@@ -174,23 +174,33 @@ public:
                 isTrainable = true;
                 info.isCustomTrainable = true;
                 info.isFlatBufferPte = false;
+                info.inputDim = inputDim;
+                info.hiddenDim = hiddenDim;
+                info.outputDim = outputDim;
+                info.totalParams = static_cast<int>(W1.size() + b1.size() + W2.size() + b2.size());
                 g_vulkan.markWeightsDirty();
                 LOGI("Loaded ET12 trainable model %s: in=%d, hid=%d, out=%d", path.c_str(), inputDim, hiddenDim, outputDim);
             } else {
                 initWeightsUnlocked(4, 16, 3);
+                info.inputDim = inputDim;
+                info.hiddenDim = hiddenDim;
+                info.outputDim = outputDim;
+                info.totalParams = static_cast<int>(W1.size() + b1.size() + W2.size() + b2.size());
             }
         } else {
             // Standard FlatBuffer ExecuTorch .pte binary (ET00 / schema identifier)
+            // Do not report stale ET12 dimensions; shape/dtype come from AAR or user/config spec.
             info.isCustomTrainable = false;
             info.isFlatBufferPte = true;
             isTrainable = false;
+            isLoaded = false;
+            info.inputDim = 0;
+            info.hiddenDim = 0;
+            info.outputDim = 0;
+            info.totalParams = 0;
             LOGI("Detected standard ExecuTorch FlatBuffer .pte (%lld bytes)", info.fileSizeBytes);
         }
 
-        info.inputDim = inputDim;
-        info.hiddenDim = hiddenDim;
-        info.outputDim = outputDim;
-        info.totalParams = static_cast<int>(W1.size() + b1.size() + W2.size() + b2.size());
         return info;
     }
 

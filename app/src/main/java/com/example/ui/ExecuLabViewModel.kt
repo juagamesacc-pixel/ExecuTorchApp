@@ -15,6 +15,8 @@ import com.example.engine.ModalityDatasetCodec
 import com.example.engine.ModelMetadata
 import com.example.engine.ModelTaskType
 import com.example.engine.PipelineConfig
+import com.example.engine.SequenceEncodingMode
+import com.example.engine.TensorDtype
 import com.example.python.PythonExportBridge
 import com.example.python.ValidationResult
 import com.example.workspace.WorkspaceFile
@@ -659,17 +661,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
         val rawParsedConfig = primaryConfigFile?.let {
             PipelineConfig.fromConfigFile(it.file, defaultMeta)
-        } ?: PipelineConfig(
-            projectName = project.name,
-            taskType = if (defaultMeta != null && CharSequenceCodec.isGenerativeCharModel(defaultMeta)) {
-                ModelTaskType.TEXT_GENERATION
-            } else {
-                ModelTaskType.TABULAR_CLASSIFICATION
-            },
-            inputDim = defaultMeta?.inputDim ?: 4,
-            hiddenDim = defaultMeta?.hiddenDim ?: 16,
-            outputDim = defaultMeta?.outputDim ?: 3
-        )
+        } ?: run {
+            val knownMeta = defaultMeta?.takeIf { it.hasKnownDims }
+            val defaultSpec = CharSequenceCodec.buildSpec()
+            val isGenDefault = knownMeta != null && CharSequenceCodec.isGenerativeModel(
+                knownMeta,
+                defaultSpec,
+                inputDtype = knownMeta.inputDtype
+            )
+            PipelineConfig(
+                projectName = project.name,
+                taskType = if (isGenDefault) ModelTaskType.TEXT_GENERATION else ModelTaskType.TABULAR_CLASSIFICATION,
+                inputDim = knownMeta?.inputDim?.takeIf { it > 0 } ?: 4,
+                hiddenDim = knownMeta?.hiddenDim?.takeIf { it > 0 } ?: 16,
+                outputDim = knownMeta?.outputDim?.takeIf { it > 0 } ?: 3,
+                inputShape = knownMeta?.inputShape.orEmpty(),
+                inputDtype = knownMeta?.inputDtype ?: TensorDtype.FLOAT32,
+                inputMethodName = defaultMeta?.entryMethods?.firstOrNull() ?: "forward"
+            )
+        }
 
         val trainDataset = if (chosenFile != null && chosenFile.folder == WorkspaceFolder.DATASETS) {
             chosenFile
@@ -704,7 +714,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val resolvedConfig = rawParsedConfig.copy(quickPrompts = resolvedPrompts)
         val initialSeed = resolvedConfig.seedPrompt.ifEmpty { resolvedPrompts.firstOrNull() ?: "" }
 
-        val defaultInputDim = defaultMeta?.inputDim ?: resolvedConfig.inputDim
+        val defaultInputDim = resolvedConfig.totalInputElements(defaultMeta)
         val defaultInputMode = resolvedConfig.resolvedDefaultMode(defaultMeta)
 
         _uiState.update { state ->
@@ -1019,17 +1029,34 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         config: PipelineConfig = _uiState.value.activeConfig,
         seedOverride: String? = null
     ): List<Float> {
-        val safeDim = targetDim.coerceIn(1, 512)
+        val safeDim = targetDim.coerceIn(1, 4096)
         if (existing.size == safeDim) return existing
-        val vocab = config.effectiveVocab
-        if (config.taskType == ModelTaskType.TEXT_GENERATION &&
-            safeDim >= vocab.length && safeDim % vocab.length == 0
-        ) {
-            val seed = (seedOverride ?: _uiState.value.textPromptSeed).ifEmpty { " " }
-            val encoded = CharSequenceCodec.encodeContextWindow(seed, safeDim / vocab.length, vocab)
-            return encoded.toList()
+        val spec = config.tokenizerSpec()
+        if (config.taskType == ModelTaskType.TEXT_GENERATION) {
+            val useTokenIds = CharSequenceCodec.resolvedEncodingIsTokenIds(
+                meta = _uiState.value.inspectedBinaryMetadata,
+                spec = spec,
+                inputDtype = config.inputDtype,
+                inputShape = config.inputShape
+            )
+            val ctxLen = if (useTokenIds) {
+                safeDim
+            } else if (safeDim >= spec.vocabSize && safeDim % spec.vocabSize == 0) {
+                safeDim / spec.vocabSize
+            } else {
+                0
+            }
+            if (ctxLen > 0) {
+                val seed = (seedOverride ?: _uiState.value.textPromptSeed).ifEmpty { " " }
+                val encoded = spec.encodeWindow(seed, ctxLen, useTokenIds)
+                if (encoded.size == safeDim) return encoded.toList()
+            }
         }
-        val mid = ((config.featureMin + config.featureMax) * 0.5f)
+        val mid = if (config.inputDtype == TensorDtype.FLOAT32) {
+            ((config.featureMin + config.featureMax) * 0.5f)
+        } else {
+            0f
+        }
         return List(safeDim) { idx -> existing.getOrElse(idx) { mid } }
     }
 
@@ -1142,7 +1169,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             val resolvedModel = builtModel ?: state.selectedTrainingModel
             val resolvedInfModel = builtModel ?: state.selectedInferenceModel
-            val effectiveInDim = builtMeta?.inputDim ?: finalConfig.inputDim
+            val activeMeta = builtMeta ?: state.inspectedBinaryMetadata
+            val effectiveInDim = finalConfig.totalInputElements(activeMeta)
             val nextSeed = finalConfig.seedPrompt.ifEmpty {
                 quickPrompts.firstOrNull() ?: state.textPromptSeed
             }
@@ -1797,7 +1825,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         maxSamples: Int = 0
     ): Pair<File?, List<String>> {
         val cfg = _uiState.value.activeConfig
-        val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+        val expectedInDim = cfg.totalInputElements(meta).coerceIn(1, 65536)
         val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
 
         return when {
@@ -1823,7 +1851,13 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             cfg.isGenerativeCapable(meta) &&
                 CharSequenceCodec.isSentenceTextFile(dataset.rootFile, expectedInDim) -> {
                 val vocab = cfg.effectiveVocab
-                val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
+                val ctxLen = CharSequenceCodec.contextLengthFor(
+                    meta = meta,
+                    spec = cfg.tokenizerSpec(),
+                    configContextChars = cfg.contextChars,
+                    inputShapeOverride = cfg.inputShape,
+                    inputDtype = cfg.inputDtype
+                )
                 val encodedFile = File(cacheDir, "encoded_${dataset.rootFile.nameWithoutExtension}_ctx${ctxLen}_v${vocab.length}.csv")
                 val count = CharSequenceCodec.encodeSentenceDatasetToCsv(
                     sourceFile = dataset.rootFile,
@@ -1845,11 +1879,17 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     ): File? {
         val cfg = _uiState.value.activeConfig
         val vocab = cfg.effectiveVocab
-        val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+        val expectedInDim = cfg.totalInputElements(meta).coerceIn(1, 65536)
         if (cfg.isGenerativeCapable(meta) &&
             CharSequenceCodec.isSentenceTextFile(sourceDataset.file, expectedInDim)
         ) {
-            val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
+            val ctxLen = CharSequenceCodec.contextLengthFor(
+                meta = meta,
+                spec = cfg.tokenizerSpec(),
+                configContextChars = cfg.contextChars,
+                inputShapeOverride = cfg.inputShape,
+                inputDtype = cfg.inputDtype
+            )
             val cacheDir = File(project.dir, ".execulab").apply { if (!exists()) mkdirs() }
             val encodedFile = File(cacheDir, "encoded_${sourceDataset.file.nameWithoutExtension}_ctx${ctxLen}_v${vocab.length}.csv")
             val count = CharSequenceCodec.encodeSentenceDatasetToCsv(
@@ -1944,8 +1984,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 _uiState.value.inspectedBinaryMetadata
             }
 
-            val expectedInDim = (loadedMeta?.inputDim ?: _uiState.value.activeConfig.inputDim).coerceIn(1, 512)
-            val evalLimit = _uiState.value.activeConfig.maxEvalSamples
+            val cfg = _uiState.value.activeConfig
+            val expectedInDim = cfg.totalInputElements(loadedMeta).coerceIn(1, 65536)
+            val shapeArg = cfg.effectiveInputShape(loadedMeta).map { it.toLong() }.toLongArray()
+            val evalLimit = cfg.maxEvalSamples
             val (resolvedFile, _) = resolveModalityDatasetCsv(project, valDataset, loadedMeta, maxSamples = evalLimit)
             val lines = resolvedFile?.readLines()?.filter { it.isNotBlank() }.orEmpty()
             if (lines.isEmpty()) {
@@ -1969,7 +2011,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     val features = tokens.take(expectedInDim).mapNotNull { it.trim().toFloatOrNull() }.toFloatArray()
                     val targetClass = tokens[expectedInDim].trim().toIntOrNull() ?: 0
                     if (features.size == expectedInDim) {
-                        val output = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                        val output = ExecuTorchNativeEngine.executeInference(
+                            inputData = features,
+                            backend = _uiState.value.preferredBackend,
+                            inputShape = shapeArg,
+                            inputDtype = cfg.inputDtype,
+                            methodName = cfg.inputMethodName,
+                            applySoftmax = cfg.applySoftmax
+                        )
                         totalLatency += output.latencyMs
                         val pred = output.probabilities.indices.maxByOrNull { output.probabilities[it] } ?: 0
                         if (pred == targetClass) correct++
@@ -2031,31 +2080,147 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 selectedInferenceModel = file,
                 isGeneratingText = false,
                 generatedTextOutput = "",
-                generatedCharsCount = 0
+                generatedCharsCount = 0,
+                inferenceOutput = null
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
             val meta = loadNativeModelTracked(file)
-            val cfg = _uiState.value.activeConfig
-            val isGen = cfg.isGenerativeCapable(meta)
-            val nextMode = if (isGen && cfg.taskType == ModelTaskType.TEXT_GENERATION) {
+            val curCfg = _uiState.value.activeConfig
+            val adaptedCfg = if (meta.hasKnownDims) {
+                val spec = curCfg.tokenizerSpec()
+                val looksGen = CharSequenceCodec.isGenerativeModel(meta, spec, null, meta.inputDtype)
+                val nextTask = when {
+                    looksGen -> ModelTaskType.TEXT_GENERATION
+                    meta.inputShape.size == 4 -> ModelTaskType.IMAGE_VISION
+                    curCfg.taskType == ModelTaskType.TEXT_GENERATION -> ModelTaskType.TABULAR_CLASSIFICATION
+                    else -> curCfg.taskType
+                }
+                curCfg.copy(
+                    taskType = nextTask,
+                    inputDim = meta.inputDim.coerceAtLeast(1),
+                    hiddenDim = if (meta.hiddenDim > 0) meta.hiddenDim else curCfg.hiddenDim,
+                    outputDim = meta.outputDim.coerceAtLeast(1),
+                    inputShape = meta.inputShape,
+                    inputDtype = meta.inputDtype,
+                    inputMethodName = meta.entryMethods.firstOrNull() ?: curCfg.inputMethodName,
+                    applySoftmax = meta.outputDim > 1
+                )
+            } else {
+                val validMethod = if (curCfg.inputMethodName in meta.entryMethods) {
+                    curCfg.inputMethodName
+                } else {
+                    meta.entryMethods.firstOrNull() ?: curCfg.inputMethodName
+                }
+                curCfg.copy(inputMethodName = validMethod)
+            }
+
+            val isGen = adaptedCfg.isGenerativeCapable(meta)
+            val nextMode = if (isGen && adaptedCfg.taskType == ModelTaskType.TEXT_GENERATION) {
                 InferenceInputMode.TEXT_GENERATE
             } else if (!isGen && _uiState.value.inputMode == InferenceInputMode.TEXT_GENERATE) {
-                cfg.resolvedDefaultMode(meta)
+                adaptedCfg.resolvedDefaultMode(meta)
+            } else if (adaptedCfg.taskType != curCfg.taskType) {
+                adaptedCfg.resolvedDefaultMode(meta)
             } else {
                 _uiState.value.inputMode
             }
+            val effectiveDim = adaptedCfg.totalInputElements(meta)
             _uiState.update { state ->
                 state.copy(
                     inspectedBinaryMetadata = meta,
+                    activeConfig = adaptedCfg,
                     inputMode = nextMode,
-                    manualInputs = resizedManualInputs(state.manualInputs, meta.inputDim, cfg)
+                    manualInputs = resizedManualInputs(emptyList(), effectiveDim, adaptedCfg, state.textPromptSeed)
                 )
             }
             if (nextMode == InferenceInputMode.TEXT_GENERATE && isGen) {
                 previewNextCharForSeed()
-            } else {
+            } else if (nextMode == InferenceInputMode.MANUAL) {
                 runManualInference()
+            }
+        }
+    }
+
+    fun applyModelSpec(
+        shape: List<Int>,
+        dtype: TensorDtype,
+        outputDim: Int,
+        methodName: String,
+        applySoftmax: Boolean,
+        classLabels: List<String>
+    ) {
+        val cleanShape = shape.filter { it > 0 }.ifEmpty { listOf(1, _uiState.value.activeConfig.inputDim.coerceAtLeast(1)) }
+        val totalElems = cleanShape.fold(1L) { acc, v -> acc * v.toLong() }.coerceIn(1L, 1_048_576L).toInt()
+        val cleanOut = outputDim.coerceIn(1, 65536)
+        val cleanMethod = methodName.trim().ifEmpty { "forward" }
+        _uiState.update { state ->
+            val updatedCfg = state.activeConfig.copy(
+                inputShape = cleanShape,
+                inputDim = totalElems,
+                outputDim = cleanOut,
+                inputDtype = dtype,
+                inputMethodName = cleanMethod,
+                applySoftmax = applySoftmax,
+                classLabels = classLabels
+            )
+            state.copy(
+                activeConfig = updatedCfg,
+                configDirtyFromUi = true,
+                manualInputs = resizedManualInputs(state.manualInputs, totalElems, updatedCfg, state.textPromptSeed),
+                notificationMessage = "Applied spec ${cleanShape.joinToString("×", "[", "]")} • ${dtype.label} • $cleanMethod()"
+            )
+        }
+        if (!_uiState.value.isTraining) {
+            if (_uiState.value.inputMode == InferenceInputMode.TEXT_GENERATE) {
+                viewModelScope.launch(Dispatchers.IO) { previewNextCharForSeed() }
+            } else if (_uiState.value.inputMode == InferenceInputMode.MANUAL) {
+                runManualInference()
+            }
+        }
+    }
+
+    fun autoDetectVocabFromDataset(tokenListMode: Boolean = false) {
+        val dataset = _uiState.value.selectedTrainModalityDataset
+            ?: _uiState.value.selectedValModalityDataset
+            ?: _uiState.value.modalityDatasets.firstOrNull { it.kind == com.example.engine.DatasetKind.TEXT_CORPUS }
+            ?: _uiState.value.datasetsList.firstOrNull()?.let { wf ->
+                ModalityDataset(
+                    id = wf.file.absolutePath,
+                    displayName = wf.name,
+                    projectName = wf.projectName,
+                    kind = com.example.engine.DatasetKind.TEXT_CORPUS,
+                    rootFile = wf.file,
+                    sampleCount = 0,
+                    classLabels = emptyList(),
+                    summary = ""
+                )
+            }
+        if (dataset == null) {
+            _uiState.update { it.copy(notificationMessage = "No text dataset available to inspect vocab") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val (charVocab, wordTokens) = CharSequenceCodec.inferVocabFromTextFile(
+                sourceFile = dataset.rootFile,
+                tokenListMode = tokenListMode
+            )
+            val prompts = CharSequenceCodec.extractQuickPromptsFromDataset(dataset.rootFile)
+            _uiState.update { state ->
+                val updated = state.activeConfig.copy(
+                    vocab = charVocab,
+                    vocabTokens = wordTokens,
+                    quickPrompts = prompts.ifEmpty { state.activeConfig.quickPrompts }
+                )
+                val count = if (tokenListMode) wordTokens.size else charVocab.length
+                state.copy(
+                    activeConfig = updated,
+                    configDirtyFromUi = true,
+                    notificationMessage = "Detected $count ${if (tokenListMode) "tokens" else "chars"} from ${dataset.displayName}"
+                )
+            }
+            if (!_uiState.value.isTraining && _uiState.value.inputMode == InferenceInputMode.TEXT_GENERATE) {
+                previewNextCharForSeed()
             }
         }
     }
@@ -2092,7 +2257,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGenerationMaxChars(maxChars: Int) {
-        val safeMax = maxChars.coerceIn(1, 512)
+        val safeMax = maxChars.coerceIn(1, 1024)
         _uiState.update {
             it.copy(
                 generationMaxChars = safeMax,
@@ -2106,11 +2271,26 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val model = state.selectedInferenceModel ?: return
         val meta = ensureNativeModelLoaded(model)
-        val vocab = state.activeConfig.effectiveVocab
-        if (!CharSequenceCodec.isGenerativeCharModel(meta, vocab)) return
-        val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
-        val windowVec = CharSequenceCodec.encodeContextWindow(state.textPromptSeed, ctxLen, vocab)
-        val output = ExecuTorchNativeEngine.executeInference(windowVec, state.preferredBackend)
+        val cfg = state.activeConfig
+        val spec = cfg.tokenizerSpec()
+        if (!cfg.isGenerativeCapable(meta) && state.inputMode != InferenceInputMode.TEXT_GENERATE) return
+        val effShape = cfg.effectiveInputShape(meta)
+        val useIds = CharSequenceCodec.resolvedEncodingIsTokenIds(meta, spec, cfg.inputDtype, effShape)
+        val ctxLen = CharSequenceCodec.contextLengthFor(meta, spec, cfg.contextChars, effShape, cfg.inputDtype)
+        val windowVec = spec.encodeWindow(state.textPromptSeed, ctxLen, useIds)
+        val execShape = if (effShape.fold(1) { acc, v -> acc * v } == windowVec.size) {
+            effShape.map { it.toLong() }.toLongArray()
+        } else {
+            longArrayOf(1L, windowVec.size.toLong())
+        }
+        val output = ExecuTorchNativeEngine.executeInference(
+            inputData = windowVec,
+            backend = state.preferredBackend,
+            inputShape = execShape,
+            inputDtype = cfg.inputDtype,
+            methodName = cfg.inputMethodName,
+            applySoftmax = true
+        )
         _uiState.update {
             it.copy(
                 inspectedBinaryMetadata = meta,
@@ -2127,49 +2307,65 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val model = state.selectedInferenceModel ?: run {
-            _uiState.update { it.copy(notificationMessage = "Select a trained .pte model first") }
+            _uiState.update { it.copy(notificationMessage = "Select a .pte model first") }
             return
         }
 
         generationJob?.cancel()
         generationJob = viewModelScope.launch(Dispatchers.IO) {
             val meta = ensureNativeModelLoaded(model)
-            val vocab = _uiState.value.activeConfig.effectiveVocab
-            if (!CharSequenceCodec.isGenerativeCharModel(meta, vocab)) {
-                _uiState.update {
-                    it.copy(
-                        isGeneratingText = false,
-                        notificationMessage = "Model outputDim=${meta.outputDim} does not match configured sequence vocab (${vocab.length})"
-                    )
-                }
-                return@launch
-            }
-
-            val ctxLen = CharSequenceCodec.contextLengthFor(meta, vocab)
+            val cfg = _uiState.value.activeConfig
+            val spec = cfg.tokenizerSpec()
+            val effShape = cfg.effectiveInputShape(meta)
+            val useIds = CharSequenceCodec.resolvedEncodingIsTokenIds(meta, spec, cfg.inputDtype, effShape)
+            val ctxLen = CharSequenceCodec.contextLengthFor(meta, spec, cfg.contextChars, effShape, cfg.inputDtype)
             val seed = _uiState.value.textPromptSeed
             val existingGenerated = if (singleStepOnly) _uiState.value.generatedTextOutput else ""
             val temperature = _uiState.value.generationTemperature
-            val steps = if (singleStepOnly) 1 else _uiState.value.generationMaxChars.coerceIn(1, 512)
+            val steps = if (singleStepOnly) 1 else _uiState.value.generationMaxChars.coerceIn(1, 1024)
 
             _uiState.update {
                 it.copy(
                     isGeneratingText = !singleStepOnly,
                     generatedTextOutput = existingGenerated,
-                    generatedCharsCount = existingGenerated.length
+                    generatedCharsCount = _uiState.value.generatedCharsCount.takeIf { singleStepOnly } ?: 0
                 )
             }
 
             val buffer = StringBuilder(seed).append(existingGenerated)
             val generatedOnly = StringBuilder(existingGenerated)
+            var tokCount = if (singleStepOnly) _uiState.value.generatedCharsCount else 0
 
             for (step in 1..steps) {
                 if (!isActive) break
-                val windowVec = CharSequenceCodec.encodeContextWindow(buffer.toString(), ctxLen, vocab)
-                val output = ExecuTorchNativeEngine.executeInference(windowVec, _uiState.value.preferredBackend)
-                val nextId = CharSequenceCodec.sampleNextToken(output.probabilities, temperature)
-                val nextChar = CharSequenceCodec.charForId(nextId, vocab)
+                val windowVec = spec.encodeWindow(buffer.toString(), ctxLen, useIds)
+                val execShape = if (effShape.fold(1) { acc, v -> acc * v } == windowVec.size) {
+                    effShape.map { it.toLong() }.toLongArray()
+                } else {
+                    longArrayOf(1L, windowVec.size.toLong())
+                }
+                val output = ExecuTorchNativeEngine.executeInference(
+                    inputData = windowVec,
+                    backend = _uiState.value.preferredBackend,
+                    inputShape = execShape,
+                    inputDtype = cfg.inputDtype,
+                    methodName = cfg.inputMethodName,
+                    applySoftmax = true
+                )
+                if (output.errorMessage != null || output.probabilities.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            isGeneratingText = false,
+                            inferenceOutput = output,
+                            activeBackend = output.activeBackend,
+                            notificationMessage = output.errorMessage ?: "Empty model output"
+                        )
+                    }
+                    break
+                }
 
-                if (!singleStepOnly && nextChar == '\n' && generatedOnly.isNotEmpty()) {
+                val nextId = CharSequenceCodec.sampleNextToken(output.probabilities, temperature)
+                if (!singleStepOnly && spec.isStopToken(nextId) && generatedOnly.isNotEmpty()) {
                     _uiState.update {
                         it.copy(
                             inferenceOutput = output,
@@ -2179,13 +2375,15 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                     break
                 }
 
-                buffer.append(nextChar)
-                generatedOnly.append(nextChar)
+                val chunk = spec.formatAppendedToken(nextId, buffer.toString())
+                buffer.append(chunk)
+                generatedOnly.append(chunk)
+                tokCount++
 
                 _uiState.update {
                     it.copy(
                         generatedTextOutput = generatedOnly.toString(),
-                        generatedCharsCount = generatedOnly.length,
+                        generatedCharsCount = tokCount,
                         inferenceOutput = output,
                         activeBackend = output.activeBackend
                     )
@@ -2215,14 +2413,64 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setManualInputsBulk(values: List<Float>) {
+        if (values.isEmpty()) return
+        val cfg = _uiState.value.activeConfig
+        val meta = _uiState.value.inspectedBinaryMetadata
+        val targetDim = cfg.totalInputElements(meta).coerceIn(1, 4096)
+        val resized = List(targetDim) { idx -> values.getOrElse(idx) { 0f } }
+        _uiState.update {
+            it.copy(
+                manualInputs = resized,
+                notificationMessage = "Applied ${minOf(values.size, targetDim)}/${targetDim} tensor values"
+            )
+        }
+        runManualInference()
+    }
+
+    fun fillManualInputs(constantValue: Float?, randomize: Boolean = false) {
+        val cfg = _uiState.value.activeConfig
+        val meta = _uiState.value.inspectedBinaryMetadata
+        val targetDim = cfg.totalInputElements(meta).coerceIn(1, 4096)
+        val lo = cfg.featureMin
+        val hi = if (cfg.featureMax > lo) cfg.featureMax else lo + 1.0f
+        val filled = List(targetDim) {
+            if (randomize) {
+                val r = lo + kotlin.random.Random.nextFloat() * (hi - lo)
+                if (cfg.inputDtype == TensorDtype.FLOAT32) r else kotlin.math.round(r)
+            } else {
+                constantValue ?: 0f
+            }
+        }
+        _uiState.update { it.copy(manualInputs = filled) }
+        runManualInference()
+    }
+
     fun runManualInference() {
-        val input = _uiState.value.manualInputs.toFloatArray()
-        val infModel = _uiState.value.selectedInferenceModel
+        val state = _uiState.value
+        val cfg = state.activeConfig
+        val meta = state.inspectedBinaryMetadata
+        val totalElems = cfg.totalInputElements(meta)
+        val rawVec = state.manualInputs
+        val input = if (rawVec.size == totalElems) {
+            rawVec.toFloatArray()
+        } else {
+            FloatArray(totalElems) { idx -> rawVec.getOrElse(idx) { 0f } }
+        }
+        val shapeArg = cfg.effectiveInputShape(meta).map { it.toLong() }.toLongArray()
+        val infModel = state.selectedInferenceModel
         viewModelScope.launch(Dispatchers.IO) {
             if (infModel != null && !_uiState.value.isTraining) {
                 ensureNativeModelLoaded(infModel)
             }
-            val output = ExecuTorchNativeEngine.executeInference(input, _uiState.value.preferredBackend)
+            val output = ExecuTorchNativeEngine.executeInference(
+                inputData = input,
+                backend = _uiState.value.preferredBackend,
+                inputShape = shapeArg,
+                inputDtype = cfg.inputDtype,
+                methodName = cfg.inputMethodName,
+                applySoftmax = cfg.applySoftmax
+            )
             _uiState.update {
                 it.copy(
                     inferenceOutput = output,
@@ -2259,7 +2507,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 _uiState.value.inspectedBinaryMetadata
             }
             val cfg = _uiState.value.activeConfig
-            val expectedInDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val effShape = cfg.effectiveInputShape(meta)
+            val expectedInDim = cfg.totalInputElements(meta).coerceIn(1, 262144)
+            val shapeArg = effShape.map { it.toLong() }.toLongArray()
             val results = mutableListOf<BatchResultRow>()
 
             if (dataset.isImage || dataset.isAudio) {
@@ -2273,7 +2523,8 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                             file = sample.file,
                             targetDim = expectedInDim,
                             scale = cfg.imageScale,
-                            colorMode = cfg.imageColorMode
+                            colorMode = cfg.imageColorMode,
+                            inputShape = effShape
                         )
                     } else {
                         ModalityDatasetCodec.extractAudioFeaturesFromFile(
@@ -2284,13 +2535,20 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                     if (features != null && features.size == expectedInDim) {
-                        val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                        val out = ExecuTorchNativeEngine.executeInference(
+                            inputData = features,
+                            backend = _uiState.value.preferredBackend,
+                            inputShape = shapeArg,
+                            inputDtype = cfg.inputDtype,
+                            methodName = cfg.inputMethodName,
+                            applySoftmax = cfg.applySoftmax
+                        )
                         val pred = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
                         val conf = out.probabilities.getOrNull(pred) ?: 0.0f
                         results.add(
                             BatchResultRow(
                                 index = idx + 1,
-                                features = features.toList(),
+                                features = features.take(8),
                                 predictedClass = pred,
                                 confidence = conf,
                                 latencyMs = out.latencyMs,
@@ -2321,13 +2579,20 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                         val floats = tokens.take(expectedInDim).mapNotNull { it.trim().toFloatOrNull() }
                         val tgt = tokens.getOrNull(expectedInDim)?.trim()?.toIntOrNull()
                         if (floats.size == expectedInDim) {
-                            val out = ExecuTorchNativeEngine.executeInference(floats.toFloatArray(), _uiState.value.preferredBackend)
+                            val out = ExecuTorchNativeEngine.executeInference(
+                                inputData = floats.toFloatArray(),
+                                backend = _uiState.value.preferredBackend,
+                                inputShape = shapeArg,
+                                inputDtype = cfg.inputDtype,
+                                methodName = cfg.inputMethodName,
+                                applySoftmax = cfg.applySoftmax
+                            )
                             val pred = out.probabilities.indices.maxByOrNull { out.probabilities[it] } ?: 0
                             val conf = out.probabilities.getOrNull(pred) ?: 0.0f
                             results.add(
                                 BatchResultRow(
                                     index = index + 1,
-                                    features = floats,
+                                    features = floats.take(8),
                                     predictedClass = pred,
                                     confidence = conf,
                                     latencyMs = out.latencyMs,
@@ -2360,7 +2625,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             } else {
                 _uiState.value.inspectedBinaryMetadata
             }
-            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val effShape = cfg.effectiveInputShape(meta)
+            val targetDim = cfg.totalInputElements(meta).coerceIn(1, 262144)
+            val shapeArg = effShape.map { it.toLong() }.toLongArray()
             val bmp = ModalityDatasetCodec.decodeBoundedBitmapFromUri(ctx, uri, maxEdgePx = 256)
             if (bmp == null) {
                 _uiState.update { it.copy(notificationMessage = "Failed to decode selected image") }
@@ -2377,19 +2644,27 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 bitmap = bmp,
                 targetDim = targetDim,
                 scale = cfg.imageScale,
-                colorMode = cfg.imageColorMode
+                colorMode = cfg.imageColorMode,
+                inputShape = effShape
             )
             val dimsLabel = "${bmp.width}×${bmp.height}"
             bmp.recycle()
 
             val fileName = ModalityDatasetCodec.queryDisplayName(ctx, uri)
-            val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+            val out = ExecuTorchNativeEngine.executeInference(
+                inputData = features,
+                backend = _uiState.value.preferredBackend,
+                inputShape = shapeArg,
+                inputDtype = cfg.inputDtype,
+                methodName = cfg.inputMethodName,
+                applySoftmax = cfg.applySoftmax
+            )
             _uiState.update {
                 it.copy(
                     inferenceOutput = out,
                     activeBackend = out.activeBackend,
                     pickedImagePreviewPath = previewFile.absolutePath,
-                    pickedImageSummary = "$fileName ($dimsLabel · ${cfg.imageColorMode})"
+                    pickedImageSummary = "$fileName ($dimsLabel → ${effShape.joinToString("×")})"
                 )
             }
         }
@@ -2405,7 +2680,9 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             } else {
                 _uiState.value.inspectedBinaryMetadata
             }
-            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val effShape = cfg.effectiveInputShape(meta)
+            val targetDim = cfg.totalInputElements(meta).coerceIn(1, 65536)
+            val shapeArg = effShape.map { it.toLong() }.toLongArray()
             val fileName = ModalityDatasetCodec.queryDisplayName(ctx, uri)
             val decoded = ModalityDatasetCodec.decodeAudioUri(ctx, uri)
             if (decoded == null) {
@@ -2414,7 +2691,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             }
             val bands = ModalityDatasetCodec.computeAudioBands(decoded.samples, decoded.samples.size, cfg.audioGain)
             val features = ModalityDatasetCodec.extractAudioFeatures(decoded.samples, decoded.samples.size, targetDim, cfg.audioGain)
-            val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+            val out = ExecuTorchNativeEngine.executeInference(
+                inputData = features,
+                backend = _uiState.value.preferredBackend,
+                inputShape = shapeArg,
+                inputDtype = cfg.inputDtype,
+                methodName = cfg.inputMethodName,
+                applySoftmax = cfg.applySoftmax
+            )
             _uiState.update {
                 it.copy(
                     audioEnergyBands = bands,
@@ -2438,16 +2722,26 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             }
             val (samples, _) = ModalityDatasetCodec.resolveSamples(dataset, cfg.classLabels, project.dir)
             val sample = samples.getOrNull(sampleIndex) ?: samples.firstOrNull() ?: return@launch
-            val targetDim = (meta?.inputDim ?: cfg.inputDim).coerceIn(1, 512)
+            val effShape = cfg.effectiveInputShape(meta)
+            val targetDim = cfg.totalInputElements(meta).coerceIn(1, 262144)
+            val shapeArg = effShape.map { it.toLong() }.toLongArray()
 
             if (dataset.isImage) {
                 val features = ModalityDatasetCodec.extractImageFeaturesFromFile(
                     file = sample.file,
                     targetDim = targetDim,
                     scale = cfg.imageScale,
-                    colorMode = cfg.imageColorMode
+                    colorMode = cfg.imageColorMode,
+                    inputShape = effShape
                 ) ?: return@launch
-                val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                val out = ExecuTorchNativeEngine.executeInference(
+                    inputData = features,
+                    backend = _uiState.value.preferredBackend,
+                    inputShape = shapeArg,
+                    inputDtype = cfg.inputDtype,
+                    methodName = cfg.inputMethodName,
+                    applySoftmax = cfg.applySoftmax
+                )
                 _uiState.update {
                     it.copy(
                         inferenceOutput = out,
@@ -2460,7 +2754,14 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 val decoded = ModalityDatasetCodec.decodeAudioFile(getApplication(), sample.file) ?: return@launch
                 val bands = ModalityDatasetCodec.computeAudioBands(decoded.samples, decoded.samples.size, cfg.audioGain)
                 val features = ModalityDatasetCodec.extractAudioFeatures(decoded.samples, decoded.samples.size, targetDim, cfg.audioGain)
-                val out = ExecuTorchNativeEngine.executeInference(features, _uiState.value.preferredBackend)
+                val out = ExecuTorchNativeEngine.executeInference(
+                    inputData = features,
+                    backend = _uiState.value.preferredBackend,
+                    inputShape = shapeArg,
+                    inputDtype = cfg.inputDtype,
+                    methodName = cfg.inputMethodName,
+                    applySoftmax = cfg.applySoftmax
+                )
                 _uiState.update {
                     it.copy(
                         audioEnergyBands = bands,
@@ -2475,10 +2776,25 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
     fun feedSensorTensor(tensor: FloatArray) {
         if (tensor.isEmpty()) return
-        val targetDim = (_uiState.value.inspectedBinaryMetadata?.inputDim ?: _uiState.value.manualInputs.size).coerceIn(1, 512)
-        val adapted = FloatArray(targetDim) { idx -> tensor[idx % tensor.size] }
+        val cfg = _uiState.value.activeConfig
+        val meta = _uiState.value.inspectedBinaryMetadata
+        val effShape = cfg.effectiveInputShape(meta)
+        val targetDim = cfg.totalInputElements(meta).coerceIn(1, 262144)
+        val shapeArg = effShape.map { it.toLong() }.toLongArray()
+        val adapted = if (tensor.size == targetDim) {
+            tensor
+        } else {
+            FloatArray(targetDim) { idx -> tensor[idx % tensor.size] }
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val output = ExecuTorchNativeEngine.executeInference(adapted, _uiState.value.preferredBackend)
+            val output = ExecuTorchNativeEngine.executeInference(
+                inputData = adapted,
+                backend = _uiState.value.preferredBackend,
+                inputShape = shapeArg,
+                inputDtype = cfg.inputDtype,
+                methodName = cfg.inputMethodName,
+                applySoftmax = cfg.applySoftmax
+            )
             _uiState.update {
                 it.copy(
                     inferenceOutput = output,
